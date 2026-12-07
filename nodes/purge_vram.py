@@ -158,10 +158,12 @@ def _purge_aimdo_lock():
         if mod is None:
             continue
         sname = str(name)
-        if not any(
-            sname == root or sname.startswith(root + ".")
-            for root in _AIMDO_WRAPPER_ROOTS
-        ):
+        _root_hit = False
+        for root in _AIMDO_WRAPPER_ROOTS:
+            if sname == root or sname.startswith(root + "."):
+                _root_hit = True
+                break
+        if not _root_hit:
             continue
         try:
             members = list(vars(mod).values())
@@ -2787,14 +2789,13 @@ class DisTorchPurgeVRAMV2:
                                     f"HSWQ W4A8: {api_name} failed "
                                     f"({name}): {e_peel}"
                                 )
-                    _w4_missing = sorted(
-                        _wn
-                        for _wn in _w4_peel_absent
-                        if any(
-                            _p in _w4_providers_seen
-                            for _p in _w4_peel_provider.get(_wn, ())
-                        )
-                    )
+                    _w4_missing = []
+                    for _wn in _w4_peel_absent:
+                        for _p in _w4_peel_provider.get(_wn, ()):
+                            if _p in _w4_providers_seen:
+                                _w4_missing.append(_wn)
+                                break
+                    _w4_missing.sort()
                     if _w4_missing:
                         print(
                             "HSWQ W4A8: peel API missing from its provider "
@@ -3553,14 +3554,13 @@ class DisTorchPurgeVRAMV2:
                                     f"HSWQ INT8/NVFP4: {api_name} failed "
                                     f"({name}): {e2}"
                                 )
-                    _ls_missing = sorted(
-                        _ln
-                        for _ln in _ls_absent
-                        if any(
-                            _p in _ls_providers_seen
-                            for _p in _ls_provider.get(_ln, ())
-                        )
-                    )
+                    _ls_missing = []
+                    for _ln in _ls_absent:
+                        for _p in _ls_provider.get(_ln, ()):
+                            if _p in _ls_providers_seen:
+                                _ls_missing.append(_ln)
+                                break
+                    _ls_missing.sort()
                     if _ls_missing:
                         print(
                             "HSWQ INT8/NVFP4: reset API missing from its provider "
