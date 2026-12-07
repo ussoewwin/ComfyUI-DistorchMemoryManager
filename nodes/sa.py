@@ -20,7 +20,7 @@ except Exception:
     mm = None
 
 # SageAttention modes
-sageattn_modes = ["disabled", "auto", "fa2", "comfy kitchen attention", "sageattn_qk_int8_pv_fp16_cuda (for only sm80)", "sageattn_qk_int8_pv_fp16_triton", "sageattn_qk_int8_pv_fp8_cuda", "sageattn_qk_int8_pv_fp8_cuda++", "sageattn3", "sageattn3_per_block_mean"]
+sageattn_modes = ["disabled", "sageattn2_auto", "Flash_Attention_2", "comfy kitchen attention", "sageattn_qk_int8_pv_fp16_cuda (for only sm80)", "sageattn_qk_int8_pv_fp16_triton", "sageattn_qk_int8_pv_fp8_cuda", "sageattn_qk_int8_pv_fp8_cuda++", "sageattn3", "sageattn3_per_block_mean"]
 _logged_sage_fallback_messages = set()
 
 
@@ -229,7 +229,7 @@ def is_flash_attention_enabled():
 
 def get_flash_func_dm():
     """
-    Build the Flash-Attention override used by the 'fa2' mode.
+    Build the Flash-Attention override used by the 'Flash_Attention_2' mode.
 
     Returns: (override_function, None) on success, or (None, reason) when
     Flash-Attention cannot be used, with the actual reason for the failure.
@@ -304,7 +304,7 @@ def _sage_package_probe():
     The selector menu is static, so the only way to know whether a mode can
     run on this machine is to try the import at run time. Reporting the real
     exception keeps the CUDA-without-the-package case on the same path the
-    fa2 branch already uses ("reason + restore"), instead of an ImportError
+    Flash_Attention_2 branch already uses ("reason + restore"), instead of an ImportError
     raised out of the ON_PRE_RUN callback.
     """
     try:
@@ -334,7 +334,7 @@ def get_sage_func_dm(sage_attention, allow_compile=False):
     # ComfyUI 0.38.x native attention_sage contract: sm_scale forwarded from the
     # model kwargs (None = kernel-internal default) and smooth_k disabled
     # (k-smoothing is hostile to quantized / DistTorch weights).
-    if sage_attention == "auto":
+    if sage_attention == "sageattn2_auto":
         def sage_func(q, k, v, is_causal=False, attn_mask=None, tensor_layout="NHD", sm_scale=None, smooth_k=False):
             return sageattn(q, k, v, is_causal=is_causal, attn_mask=attn_mask, tensor_layout=tensor_layout, sm_scale=sm_scale, smooth_k=smooth_k)
     elif sage_attention.startswith("sageattn_qk_int8_pv_fp16_cuda"):
@@ -529,7 +529,7 @@ class PatchSageAttentionDM():
     def INPUT_TYPES(s):
         return {"required": {
             "model": ("MODEL",),
-            "accel_attention": (sageattn_modes, {"default": "disabled", "tooltip": "Global patch comfy attention to use SageAttention, Flash-Attention, or the Comfy Kitchen INT8 backend. 'disabled' restores the previously configured attention backend (the one ComfyUI selected from its startup arguments) instead of forcing Flash-Attention; 'fa2' selects Flash-Attention explicitly."}),
+            "accel_attention": (sageattn_modes, {"default": "disabled", "tooltip": "Global patch comfy attention to use SageAttention, Flash-Attention, or the Comfy Kitchen INT8 backend. 'disabled' restores the previously configured attention backend (the one ComfyUI selected from its startup arguments) instead of forcing Flash-Attention; 'Flash_Attention_2' selects Flash-Attention explicitly."}),
         },
         "optional": {
             "allow_compile": ("BOOLEAN", {"default": False, "tooltip": "Allow the use of torch.compile for the sage attention function, requires latest sageattn 2.2.0 or higher."}),
@@ -568,7 +568,7 @@ class PatchSageAttentionDM():
             # The sage modes import from sageattention inside the resolver; check
             # the package here so a missing install degrades with a reason instead
             # of raising out of this callback.
-            if accel_attention not in ("disabled", "comfy kitchen attention", "fa2"):
+            if accel_attention not in ("disabled", "comfy kitchen attention", "Flash_Attention_2"):
                 _sage_ok, _sage_reason = _sage_package_probe()
                 if not _sage_ok:
                     logging.error(
@@ -582,11 +582,11 @@ class PatchSageAttentionDM():
 
             if accel_attention == "comfy kitchen attention":
                 new_override = make_comfy_kitchen_override_dm(get_comfy_kitchen_func_dm())
-            elif accel_attention == "fa2":
+            elif accel_attention == "Flash_Attention_2":
                 new_override, unavailable_reason = get_flash_func_dm()
                 if new_override is None:
                     logging.error(
-                        "Cannot use the 'fa2' mode because %s; keeping the previously configured attention backend."
+                        "Cannot use the 'Flash_Attention_2' mode because %s; keeping the previously configured attention backend."
                         % unavailable_reason
                     )
                     _restore_previous(m, prev_override, prev_global_attn, report_flash=True)
