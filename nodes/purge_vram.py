@@ -2596,6 +2596,39 @@ class DisTorchPurgeVRAMV2:
                                     f"({name}): {e_peel}"
                                 )
 
+                    # --- Peel the W4A8 families (Flux1 / Qwen Image) ---
+                    # Each family wraps ops.mixed_precision_ops under its own stamp
+                    # (_hswq_w4a8_stack_ver / _hswq_qwen_w4a8_stack_ver) and its
+                    # uninstall restores only its own layer and resets its own
+                    # gate, so the two calls cannot peel each other. Both loaders
+                    # re-apply on load (flux1_w4a8_load_unet / qwen_w4a8_load_unet),
+                    # so peeling here cannot leave a pack unarmed.
+                    for name, mod in list(__import__("sys").modules.items()):
+                        if mod is None:
+                            continue
+                        nlow = str(name).replace("\\", "/").lower()
+                        if "w4a8" not in nlow:
+                            continue
+                        for api_name in (
+                            "uninstall_comfy_quant_w4a8_patches",
+                            "uninstall_w4a8_lora_bake",
+                        ):
+                            fn = _safe_getattr(mod, api_name, None)
+                            if not callable(fn):
+                                continue
+                            try:
+                                ret = fn()
+                                cleared.append(f"{api_name}@{name}={ret!r}")
+                                print(
+                                    "HSWQ W4A8: peel "
+                                    f"{api_name} via {name} -> {ret!r}"
+                                )
+                            except Exception as e_peel:
+                                print(
+                                    f"HSWQ W4A8: {api_name} failed "
+                                    f"({name}): {e_peel}"
+                                )
+
                     # --- Peel ZI INT8-protect load arm on ops._load_quantized_module ---
                     # SDXL INT8 ConvRot and ZI INT8 protect share conf shape
                     # (int8_tensorwise + convrot). Loader peel may leave
