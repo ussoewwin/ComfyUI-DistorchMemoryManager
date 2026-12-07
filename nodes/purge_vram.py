@@ -108,6 +108,21 @@ def _purge_cell_load(fn, cell_name: str):
     return None
 
 
+def _purge_guard_lock(g):
+    """Return the guard RLock held in a fast-disk guard module dict, or None.
+
+    The guard module is identified by apply_comfy_aimdo_fastdisk_guard, so a
+    foreign wrapper that happens to expose its own _NATIVE_LOCK cannot be taken
+    for the guard's lock.
+    """
+    try:
+        if not callable(g.get("apply_comfy_aimdo_fastdisk_guard")):
+            return None
+        return _purge_valid_lock(g.get("_NATIVE_LOCK"))
+    except Exception:
+        return None
+
+
 def _purge_aimdo_lock():
     """Return (lock, origin) of the HSWQ fast-disk native lock, or (None, None).
 
@@ -132,7 +147,7 @@ def _purge_aimdo_lock():
         if not (sname.endswith(_AIMDO_GUARD_SUFFIX) or sname.endswith(_AIMDO_GUARD_ALIASES)):
             continue
         try:
-            lock = _purge_valid_lock(getattr(mod, "_NATIVE_LOCK", None))
+            lock = _purge_guard_lock(vars(mod))
         except Exception:
             lock = None
         if lock is not None:
@@ -165,7 +180,7 @@ def _purge_aimdo_lock():
             if marker in seen:
                 continue
             seen.add(marker)
-            lock = _purge_valid_lock(g.get("_NATIVE_LOCK"))
+            lock = _purge_guard_lock(g)
             if lock is not None:
                 return lock, "%s: wrapper globals" % sname
     return None, None
@@ -3068,6 +3083,88 @@ class DisTorchPurgeVRAMV2:
                             )
                     except Exception as e_i8mp:
                         print(f"HSWQ INT8: int8 conv mp peel failed: {e_i8mp}")
+
+                    # --- Stabilise the ops.mixed_precision_ops chain ---
+                    # The family wraps nest in load order, so a single pass can leave a
+                    # lower wrap exposed (Krea2 on top of a W4A8 arm, INT8 conv on top of
+                    # Krea2, ...). Repeat every factory peel until a pass peels nothing.
+                    try:
+                        import comfy.ops as _ops_stab
+
+                        def _stab_peel_krea2() -> int:
+                            cur = getattr(_ops_stab, "mixed_precision_ops", None)
+                            seen = set()
+                            peeled = 0
+                            while cur is not None and callable(cur) and id(cur) not in seen:
+                                seen.add(id(cur))
+                                if not getattr(cur, "_hswq_krea2_stack", False):
+                                    break
+                                nxt = getattr(cur, "_hswq_nvfp4_orig_mp", None)
+                                if nxt is None or nxt is cur:
+                                    break
+                                _ops_stab.mixed_precision_ops = nxt
+                                peeled += 1
+                                cur = nxt
+                            return peeled
+
+                        def _stab_peel_int8_conv() -> int:
+                            cur = getattr(_ops_stab, "mixed_precision_ops", None)
+                            seen = set()
+                            peeled = 0
+                            while cur is not None and callable(cur) and id(cur) not in seen:
+                                seen.add(id(cur))
+                                if not getattr(cur, "_hswq_int8_conv_patched", False):
+                                    break
+                                nxt = _purge_cell_load(cur, "original_mp")
+                                if nxt is None or nxt is cur:
+                                    break
+                                _ops_stab.mixed_precision_ops = nxt
+                                peeled += 1
+                                cur = nxt
+                            return peeled
+
+                        _stab_w4_mods = []
+                        for _sn, _sm in list(__import__("sys").modules.items()):
+                            if _sm is None:
+                                continue
+                            if "w4a8" not in str(_sn).replace("\\", "/").lower():
+                                continue
+                            _stab_w4_mods.append(_sm)
+
+                        _stab_total = 0
+                        _stab_passes = 0
+                        while _stab_passes < 8:
+                            _stab_passes += 1
+                            _prog = _stab_peel_krea2() + _stab_peel_int8_conv()
+                            for _sm in _stab_w4_mods:
+                                fn = _safe_getattr(
+                                    _sm, "uninstall_comfy_quant_w4a8_patches", None
+                                )
+                                if not callable(fn):
+                                    continue
+                                try:
+                                    if fn():
+                                        _prog += 1
+                                except Exception as e_stab_w4:
+                                    print(
+                                        "HSWQ W4A8: stabilisation uninstall failed: "
+                                        f"{e_stab_w4}"
+                                    )
+                            _stab_total += _prog
+                            if not _prog:
+                                break
+                        if _stab_total:
+                            cleared.append(f"factory_chain_stabilised={_stab_total}")
+                            print(
+                                "HSWQ INT8/NVFP4: factory chain stabilised "
+                                f"(peeled {_stab_total} more layer(s), "
+                                f"{_stab_passes} pass(es))"
+                            )
+                    except Exception as e_stab:
+                        print(
+                            "HSWQ INT8/NVFP4: factory chain stabilisation failed: "
+                            f"{e_stab}"
+                        )
 
                     # --- Peel ZI/NVFP4 Linear.convert_weight / set_weight wraps ---
                     # uninstall_zimage_nvfp4_lora_bake only peels Dynamic.load /
