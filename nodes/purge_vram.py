@@ -76,6 +76,23 @@ def _purge_valid_lock(lock):
     return None
 
 
+_PURGE_SKIP_NOTES = set()
+
+
+def _purge_note_skip(scope: str, name: str, reason: str) -> None:
+    """Print one line the first time a step cannot run, and why.
+
+    The node's contract is that every step reports what it did or why it
+    skipped; these are the lines for the optional ComfyUI / aimdo APIs. One
+    print per (scope, name) per process keeps repeated purges readable.
+    """
+    key = (str(scope), str(name))
+    if key in _PURGE_SKIP_NOTES:
+        return
+    _PURGE_SKIP_NOTES.add(key)
+    print(f"VRAM purge[{scope}]: skip {name}: {reason}")
+
+
 def _purge_aimdo_lock():
     """Return (lock, origin) of the HSWQ fast-disk native lock, or (None, None).
 
@@ -147,6 +164,11 @@ def _purge_sync_offload_streams() -> bool:
         return False
     fn = getattr(mm, "sync_all_offload_streams", None)
     if not callable(fn):
+        _purge_note_skip(
+            "quiesce",
+            "sync_all_offload_streams",
+            "not present in comfy.model_management (no async offload streams)",
+        )
         return False
     try:
         fn()
@@ -164,6 +186,11 @@ def _purge_release_ram_cache(free_active: bool = True) -> int:
         return 0
     fn = getattr(cmm, "extra_ram_release", None)
     if not callable(fn):
+        _purge_note_skip(
+            "quiesce",
+            "extra_ram_release",
+            "not present in comfy.memory_management (ComfyUI < 0.46)",
+        )
         return 0
     try:
         freed = fn(_PURGE_UNBOUNDED, free_active=free_active)
@@ -192,10 +219,22 @@ def _purge_vbar_release_pending(tag: str) -> int:
     except Exception:
         return 0
     pending = getattr(mm, "PENDING_VBAR_CASTS", None)
-    if not isinstance(pending, dict) or not pending:
+    if not isinstance(pending, dict):
+        _purge_note_skip(
+            "vbar",
+            "PENDING_VBAR_CASTS",
+            "not present in comfy.model_management (dynamic VRAM before ComfyUI 0.47)",
+        )
+        return 0
+    if not pending:
         return 0
     fn = getattr(mm, "cleanup_vbar_casts", None)
     if not callable(fn):
+        _purge_note_skip(
+            "vbar",
+            "cleanup_vbar_casts",
+            "PENDING_VBAR_CASTS exists but the drain function does not",
+        )
         return 0
     count = len(pending)
     try:
@@ -212,9 +251,19 @@ def _purge_vbar_report(tag: str) -> int:
     try:
         import comfy_aimdo.model_vbar as mv
     except Exception:
+        _purge_note_skip(
+            "vbar",
+            "comfy_aimdo.model_vbar",
+            "module not importable (aimdo not installed or disabled)",
+        )
         return 0
     fn = getattr(mv, "vbars_analyze", None)
     if not callable(fn):
+        _purge_note_skip(
+            "vbar",
+            "vbars_analyze",
+            "comfy_aimdo.model_vbar present without vbars_analyze",
+        )
         return 0
     try:
         resident = int(fn() or 0)
@@ -2647,7 +2696,8 @@ class DisTorchPurgeVRAMV2:
                                 )
                     if _zi_modules_seen and _zi_peel_absent:
                         print(
-                            "HSWQ INT8/NVFP4: peel API absent on every scanned module: "
+                            "HSWQ INT8/NVFP4: peel API absent on every scanned "
+                            f"module (checked {_zi_modules_seen}): "
                             + ", ".join(sorted(_zi_peel_absent))
                         )
 
@@ -2690,7 +2740,8 @@ class DisTorchPurgeVRAMV2:
                                 )
                     if _w4_modules_seen and _w4_peel_absent:
                         print(
-                            "HSWQ W4A8: peel API absent on every scanned module: "
+                            "HSWQ W4A8: peel API absent on every scanned "
+                            f"module (checked {_w4_modules_seen}): "
                             + ", ".join(sorted(_w4_peel_absent))
                         )
 
@@ -2907,6 +2958,12 @@ class DisTorchPurgeVRAMV2:
                         _coq_peeled = 0
                         _coq_seen = set()
                         _cur_coq = getattr(_utils_peel_coq, "convert_old_quants", None)
+                        if _cur_coq is None:
+                            _purge_note_skip(
+                                "peel",
+                                "comfy.utils.convert_old_quants",
+                                "attribute not present on this ComfyUI build",
+                            )
                         while (
                             _cur_coq is not None
                             and callable(_cur_coq)
@@ -3299,6 +3356,12 @@ class DisTorchPurgeVRAMV2:
                                     f"HSWQ INT8/NVFP4: {api_name} failed "
                                     f"({name}): {e2}"
                                 )
+                    if _ls_modules_seen and _ls_absent:
+                        print(
+                            "HSWQ INT8/NVFP4: reset API absent on every scanned "
+                            f"module (checked {_ls_modules_seen}): "
+                            + ", ".join(sorted(_ls_absent))
+                        )
 
                     # --- ALWAYS local gc: every HSWQ module residual (INT8+NVFP4+Detailer models) ---
                     local_dropped = 0
