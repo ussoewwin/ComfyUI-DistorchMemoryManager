@@ -16,6 +16,7 @@ __version__ = "2.5.7"
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', '..'))
 
 _SAGE160_LOGGED = set()
+_GQA_NOTED = set()
 
 
 def _install_sage_attention_noise_guard():
@@ -40,6 +41,15 @@ def _install_sage_attention_noise_guard():
     if getattr(original_wrapped, "_dm_sage160_guard", False):
         return
 
+    try:
+        import comfy.ops as _comfy_ops
+    except Exception as e_ops:
+        _comfy_ops = None
+        print(
+            "[ComfyUI-VRAM-Manager] WARNING: comfy.ops unavailable for GQA "
+            f"expansion: {e_ops}"
+        )
+
     @comfy_attention.wrap_attn
     def attention_sage_guarded(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
         if kwargs.get("low_precision_attention", True) is False:
@@ -57,7 +67,23 @@ def _install_sage_attention_noise_guard():
             b, _, _, dim_head = q.shape
             tensor_layout = "HND"
             if enable_gqa:
-                k, v = comfy.ops.repeat_kv_for_gqa(k, v, q.shape[-3], -3)
+                # Native attention.py uses comfy.ops.repeat_kv_for_gqa for the same
+                # expansion; the local repeat covers builds without that helper.
+                if _comfy_ops is not None and callable(
+                    getattr(_comfy_ops, "repeat_kv_for_gqa", None)
+                ):
+                    k, v = _comfy_ops.repeat_kv_for_gqa(k, v, q.shape[-3], -3)
+                else:
+                    if "fallback" not in _GQA_NOTED:
+                        _GQA_NOTED.add("fallback")
+                        print(
+                            "[ComfyUI-VRAM-Manager] comfy.ops.repeat_kv_for_gqa "
+                            "unavailable; using local GQA expansion"
+                        )
+                    _n_rep = int(q.shape[-3]) // int(k.shape[-3])
+                    if _n_rep > 1:
+                        k = k.repeat_interleave(_n_rep, dim=-3)
+                        v = v.repeat_interleave(_n_rep, dim=-3)
         else:
             b, _, dim_head = q.shape
             dim_head //= heads
