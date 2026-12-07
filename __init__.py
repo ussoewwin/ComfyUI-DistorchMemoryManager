@@ -80,7 +80,22 @@ def _install_sage_attention_noise_guard():
                             "[ComfyUI-VRAM-Manager] comfy.ops.repeat_kv_for_gqa "
                             "unavailable; using local GQA expansion"
                         )
-                    _n_rep = int(q.shape[-3]) // int(k.shape[-3])
+                    # Mirror comfy.ops.gqa_repeat_factor: mismatched or
+                    # non-divisible head counts must fail, not silently floor.
+                    _qh = int(q.shape[-3])
+                    _kh = int(k.shape[-3])
+                    _vh = int(v.shape[-3])
+                    if _kh != _vh:
+                        raise ValueError(
+                            "Key/value head count mismatch for GQA: "
+                            f"{_kh} != {_vh}"
+                        )
+                    if _qh != _kh and _qh % _kh != 0:
+                        raise ValueError(
+                            "Query heads must be divisible by key/value "
+                            f"heads for GQA: {_qh} vs {_kh}"
+                        )
+                    _n_rep = _qh // _kh
                     if _n_rep > 1:
                         k = k.repeat_interleave(_n_rep, dim=-3)
                         v = v.repeat_interleave(_n_rep, dim=-3)
