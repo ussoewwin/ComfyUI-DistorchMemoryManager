@@ -93,6 +93,21 @@ def _purge_note_skip(scope: str, name: str, reason: str) -> None:
     print(f"VRAM purge[{scope}]: skip {name}: {reason}")
 
 
+def _purge_cell_load(fn, cell_name: str):
+    """Return the named closure cell of fn, or None (no dir()/getattr probing)."""
+    try:
+        cells = getattr(fn, "__closure__", None) or ()
+        code = getattr(fn, "__code__", None)
+        if code is None:
+            return None
+        for name, cell in zip(code.co_freevars, cells):
+            if name == cell_name:
+                return cell.cell_contents
+    except Exception:
+        return None
+    return None
+
+
 def _purge_aimdo_lock():
     """Return (lock, origin) of the HSWQ fast-disk native lock, or (None, None).
 
@@ -2659,12 +2674,14 @@ class DisTorchPurgeVRAMV2:
                     # --- Peel Z Image parity / bake hooks so SDXL TC is not poisoned ---
                     # Loader also does this on SDXL load; Distorch must do it on purge so
                     # the next model (SDXL after ZI) never inherits comfy_parity / ZI bake.
-                    _zi_peel_names = (
-                        "_clear_zimage_parity_contamination_for_sdxl",
-                        "restore_nvfp4_tc_product_stack",
-                        "uninstall_zimage_nvfp4_lora_bake",
-                    )
+                    _zi_peel_family = {
+                        "_clear_zimage_parity_contamination_for_sdxl": "sdxl_convrot_nvfp4",
+                        "restore_nvfp4_tc_product_stack": "zimage_convrot_nvfp4",
+                        "uninstall_zimage_nvfp4_lora_bake": "zimage_convrot_nvfp4",
+                    }
+                    _zi_peel_names = tuple(_zi_peel_family)
                     _zi_peel_absent = set(_zi_peel_names)
+                    _zi_families_seen = set()
                     _zi_modules_seen = 0
                     for name, mod in list(__import__("sys").modules.items()):
                         if mod is None:
@@ -2677,6 +2694,9 @@ class DisTorchPurgeVRAMV2:
                         ):
                             continue
                         _zi_modules_seen += 1
+                        for _zi_fam in set(_zi_peel_family.values()):
+                            if _zi_fam in nlow:
+                                _zi_families_seen.add(_zi_fam)
                         for api_name in _zi_peel_names:
                             fn = _safe_getattr(mod, api_name, None)
                             if not callable(fn):
@@ -2694,11 +2714,15 @@ class DisTorchPurgeVRAMV2:
                                     f"HSWQ INT8/NVFP4: {api_name} failed "
                                     f"({name}): {e_peel}"
                                 )
-                    if _zi_modules_seen and _zi_peel_absent:
+                    _zi_missing = sorted(
+                        _zn
+                        for _zn in _zi_peel_absent
+                        if _zi_peel_family.get(_zn) in _zi_families_seen
+                    )
+                    if _zi_missing:
                         print(
-                            "HSWQ INT8/NVFP4: peel API absent on every scanned "
-                            f"module (checked {_zi_modules_seen}): "
-                            + ", ".join(sorted(_zi_peel_absent))
+                            "HSWQ INT8/NVFP4: peel API missing from its own "
+                            "family module: " + ", ".join(_zi_missing)
                         )
 
                     # --- Peel the W4A8 families (Flux1 / Qwen Image) ---
@@ -2708,11 +2732,16 @@ class DisTorchPurgeVRAMV2:
                     # gate, so the two calls cannot peel each other. Both loaders
                     # re-apply on load (flux1_w4a8_load_unet / qwen_w4a8_load_unet),
                     # so peeling here cannot leave a pack unarmed.
-                    _w4_peel_names = (
-                        "uninstall_comfy_quant_w4a8_patches",
-                        "uninstall_w4a8_lora_bake",
-                    )
+                    _w4_peel_provider = {
+                        "uninstall_comfy_quant_w4a8_patches": (
+                            "flux1_comfy_quant_w4a8",
+                            "qwen_comfy_quant_w4a8_arm",
+                        ),
+                        "uninstall_w4a8_lora_bake": ("w4a8_lora_bake",),
+                    }
+                    _w4_peel_names = tuple(_w4_peel_provider)
                     _w4_peel_absent = set(_w4_peel_names)
+                    _w4_providers_seen = set()
                     _w4_modules_seen = 0
                     for name, mod in list(__import__("sys").modules.items()):
                         if mod is None:
@@ -2721,6 +2750,11 @@ class DisTorchPurgeVRAMV2:
                         if "w4a8" not in nlow:
                             continue
                         _w4_modules_seen += 1
+                        for _w4_pat in {
+                            _p for _pats in _w4_peel_provider.values() for _p in _pats
+                        }:
+                            if _w4_pat in nlow:
+                                _w4_providers_seen.add(_w4_pat)
                         for api_name in _w4_peel_names:
                             fn = _safe_getattr(mod, api_name, None)
                             if not callable(fn):
@@ -2738,11 +2772,18 @@ class DisTorchPurgeVRAMV2:
                                     f"HSWQ W4A8: {api_name} failed "
                                     f"({name}): {e_peel}"
                                 )
-                    if _w4_modules_seen and _w4_peel_absent:
+                    _w4_missing = sorted(
+                        _wn
+                        for _wn in _w4_peel_absent
+                        if any(
+                            _p in _w4_providers_seen
+                            for _p in _w4_peel_provider.get(_wn, ())
+                        )
+                    )
+                    if _w4_missing:
                         print(
-                            "HSWQ W4A8: peel API absent on every scanned "
-                            f"module (checked {_w4_modules_seen}): "
-                            + ", ".join(sorted(_w4_peel_absent))
+                            "HSWQ W4A8: peel API missing from its provider "
+                            "module: " + ", ".join(_w4_missing)
                         )
 
                     # --- Peel ZI INT8-protect load arm on ops._load_quantized_module ---
@@ -2771,6 +2812,7 @@ class DisTorchPurgeVRAMV2:
                                 or getattr(fn, "_hswq_int8_protect_in_load", False)
                                 or getattr(fn, "_hswq_int8_protect_arm_v2", False)
                                 or getattr(fn, "_hswq_int8_decode_patched", False)
+        or getattr(fn, "_hswq_w4a8_decode_patched", False)
                                 or getattr(fn, "_hswq_krea2_full_load", False)
                                 or (
                                     getattr(fn, "_hswq_nvfp4_full_load", False)
@@ -2905,7 +2947,7 @@ class DisTorchPurgeVRAMV2:
                             if mod is None:
                                 continue
                             nlow = str(name).replace("\\", "/").lower()
-                            if "krea2_convrot_int8" not in nlow:
+                            if "krea2_convrot_int8.int8_lora_bake" not in nlow:
                                 continue
                             _k2i_seen += 1
                             for api_name in (
@@ -2992,6 +3034,40 @@ class DisTorchPurgeVRAMV2:
                             "HSWQ INT8/NVFP4: convert_old_quants peel failed: "
                             f"{e_coq}"
                         )
+
+                    # --- Peel the SD1.5 INT8 mixed_precision_ops conv wrap ---
+                    # mixed_precision_ops_force_conv is stamped
+                    # _hswq_int8_conv_patched and keeps the previous factory in
+                    # the ``original_mp`` closure cell; the INT8 loader re-applies
+                    # it on every load (apply_comfy_quant_int8_patches).
+                    try:
+                        import comfy.ops as _ops_peel_i8
+
+                        _i8_mp_peeled = 0
+                        _i8_seen = set()
+                        _cur_mp = getattr(_ops_peel_i8, "mixed_precision_ops", None)
+                        while (
+                            _cur_mp is not None
+                            and callable(_cur_mp)
+                            and id(_cur_mp) not in _i8_seen
+                        ):
+                            _i8_seen.add(id(_cur_mp))
+                            if not getattr(_cur_mp, "_hswq_int8_conv_patched", False):
+                                break
+                            _nxt_mp = _purge_cell_load(_cur_mp, "original_mp")
+                            if _nxt_mp is None or _nxt_mp is _cur_mp:
+                                break
+                            _ops_peel_i8.mixed_precision_ops = _nxt_mp
+                            _i8_mp_peeled += 1
+                            _cur_mp = _nxt_mp
+                        if _i8_mp_peeled:
+                            cleared.append(f"int8_conv_mp_peel={_i8_mp_peeled}")
+                            print(
+                                "HSWQ INT8: peeled mixed_precision_ops conv wrap "
+                                f"layers={_i8_mp_peeled}"
+                            )
+                    except Exception as e_i8mp:
+                        print(f"HSWQ INT8: int8 conv mp peel failed: {e_i8mp}")
 
                     # --- Peel ZI/NVFP4 Linear.convert_weight / set_weight wraps ---
                     # uninstall_zimage_nvfp4_lora_bake only peels Dynamic.load /
@@ -3316,16 +3392,36 @@ class DisTorchPurgeVRAMV2:
                             )
 
                     # --- Loader parity / stats clear (best-effort; never gates local gc) ---
-                    _ls_names = (
-                        "clear_nvfp4_parity_hadamard_caches",
-                        "reset_nvfp4_forward_stats",
-                        "reset_nvfp4_lora_log_counters",
-                        "reset_int8_lora_log_counters",
-                        "clear_nvfp4_runtime_pools",
-                        "clear_nvfp4_cudagraphs",
-                    )
+                    _ls_provider = {
+                        "clear_nvfp4_parity_hadamard_caches": (
+                            "nvfp4_comfy_parity",
+                            "w4a8_comfy_parity",
+                        ),
+                        "reset_nvfp4_forward_stats": ("nvfp4_forward",),
+                        "reset_nvfp4_lora_log_counters": ("nvfp4_forward",),
+                        "reset_int8_lora_log_counters": ("comfy_quant_int8",),
+                        "clear_nvfp4_runtime_pools": ("nvfp4_runtime", "w4a8_runtime"),
+                        "clear_nvfp4_cudagraphs": ("nvfp4_runtime", "w4a8_runtime"),
+                        "reset_nvfp4_parity_load_counters": (
+                            "nvfp4_comfy_parity",
+                            "w4a8_comfy_parity",
+                        ),
+                        "reset_int8_forward_stats": (
+                            "krea2_convrot_int8.int8_forward",
+                        ),
+                        "reset_w4a8_forward_stats": ("w4a8_forward",),
+                        "reset_w4a8_lora_log_counters": (
+                            "qwen image convrot w4a8.comfy_quant_w4a8",
+                        ),
+                        "reset_w4a8_lora_bake_log_counters": ("w4a8_lora_bake",),
+                        "reset_zimage_nvfp4_lora_bake_log_counters": (
+                            "nvfp4_lora_bake",
+                        ),
+                        "reset_int8_gemm_stats": ("clip_int8_gemm.arm",),
+                    }
+                    _ls_names = tuple(_ls_provider)
                     _ls_absent = set(_ls_names)
-                    _ls_modules_seen = 0
+                    _ls_providers_seen = set()
                     for name, mod in list(__import__("sys").modules.items()):
                         if mod is None:
                             continue
@@ -3338,7 +3434,11 @@ class DisTorchPurgeVRAMV2:
                             or "patches" in nlow
                         ):
                             continue
-                        _ls_modules_seen += 1
+                        for _ls_pat in {
+                            _p for _pats in _ls_provider.values() for _p in _pats
+                        }:
+                            if _ls_pat in nlow:
+                                _ls_providers_seen.add(_ls_pat)
                         for api_name in _ls_names:
                             fn = _safe_getattr(mod, api_name, None)
                             if not callable(fn):
@@ -3356,11 +3456,18 @@ class DisTorchPurgeVRAMV2:
                                     f"HSWQ INT8/NVFP4: {api_name} failed "
                                     f"({name}): {e2}"
                                 )
-                    if _ls_modules_seen and _ls_absent:
+                    _ls_missing = sorted(
+                        _ln
+                        for _ln in _ls_absent
+                        if any(
+                            _p in _ls_providers_seen
+                            for _p in _ls_provider.get(_ln, ())
+                        )
+                    )
+                    if _ls_missing:
                         print(
-                            "HSWQ INT8/NVFP4: reset API absent on every scanned "
-                            f"module (checked {_ls_modules_seen}): "
-                            + ", ".join(sorted(_ls_absent))
+                            "HSWQ INT8/NVFP4: reset API missing from its provider "
+                            "module: " + ", ".join(_ls_missing)
                         )
 
                     # --- ALWAYS local gc: every HSWQ module residual (INT8+NVFP4+Detailer models) ---
