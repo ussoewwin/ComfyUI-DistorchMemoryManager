@@ -176,6 +176,56 @@ def _purge_release_ram_cache(free_active: bool = True) -> int:
         return 0
 
 
+def _purge_vbar_release_pending(tag: str) -> int:
+    """Release pending dynamic-VRAM (VBAR) cast pins when ComfyUI 0.47+ has them.
+
+    ``PENDING_VBAR_CASTS`` holds casts that pinned VBAR pages; ComfyUI drains it
+    when a model use context exits, which does not happen inside a purge node.
+    ``cleanup_vbar_casts()`` is that same drain, so a cast left behind by an
+    interrupted or failed load cannot keep its pages pinned through the purge.
+    The VBAR allocations themselves belong to the model that created them and are
+    closed by ComfyUI on context exit; this node does not close them, because
+    closing a live model's vbar would invalidate its weights.
+    """
+    try:
+        import comfy.model_management as mm
+    except Exception:
+        return 0
+    pending = getattr(mm, "PENDING_VBAR_CASTS", None)
+    if not isinstance(pending, dict) or not pending:
+        return 0
+    fn = getattr(mm, "cleanup_vbar_casts", None)
+    if not callable(fn):
+        return 0
+    count = len(pending)
+    try:
+        fn()
+    except Exception as e:
+        print(f"VRAM purge[{tag}]: vbar cast cleanup failed: {e}")
+        return 0
+    print(f"VRAM purge[{tag}]: released {count} pending vbar cast(s)")
+    return count
+
+
+def _purge_vbar_report(tag: str) -> int:
+    """Log dynamic-VRAM (VBAR) residency in MB so the freed figure is readable."""
+    try:
+        import comfy_aimdo.model_vbar as mv
+    except Exception:
+        return 0
+    fn = getattr(mv, "vbars_analyze", None)
+    if not callable(fn):
+        return 0
+    try:
+        resident = int(fn() or 0)
+    except Exception as e:
+        print(f"VRAM purge[{tag}]: vbars_analyze failed: {e}")
+        return 0
+    if resident:
+        print(f"VRAM purge[{tag}]: vbar_resident={resident / (1024 * 1024):.1f} MB")
+    return resident
+
+
 def _purge_drain_module_pins() -> dict:
     """Flush and unregister every per-module pin through ComfyUI's own API.
 
@@ -212,11 +262,15 @@ def _purge_drain_module_pins() -> dict:
 def _purge_quiesce(tag: str) -> None:
     """Quiesce async copies and release the host RAM cache (no model teardown)."""
     synced = _purge_sync_offload_streams()
+    vbar_casts = _purge_vbar_release_pending(tag)
     freed = _purge_release_ram_cache()
     print(
         f"VRAM purge[{tag}]: offload_streams_synced={synced} "
         f"ram_cache_released={freed / (1024 * 1024):.1f} MB"
     )
+    if vbar_casts:
+        print(f"VRAM purge[{tag}]: vbar_casts_released={vbar_casts}")
+    _purge_vbar_report(tag)
 
 
 class DisTorchPurgeVRAMV2:
@@ -3213,6 +3267,8 @@ class DisTorchPurgeVRAMV2:
                         )
                     else:
                         print("HSWQ INT8/NVFP4: HSWQ/comfy_kitchen caches already empty")
+                    _purge_vbar_release_pending("after-reset")
+                    _purge_vbar_report("after-reset")
 
                 def _force_unregister_comfy_pins() -> int:
                     """Unregister every cudaHostRegister tracked by ComfyUI PINNED_MEMORY."""
