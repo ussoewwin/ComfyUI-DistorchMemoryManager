@@ -138,8 +138,8 @@ This is a completely original implementation designed specifically for Distorch 
 * **Options**:
   * `accel_attention`: Attention backend selection
     * `disabled`: Restore the previously configured attention backend (the one ComfyUI selected from its startup arguments) instead of forcing Flash-Attention
-    * `auto`: Automatic SageAttention implementation
-    * `fa2`: Flash-Attention (the installed flash-attn build, FA-2 or FA-3)
+    * `sageattn2_auto`: Automatic SageAttention implementation
+    * `Flash_Attention_2`: Flash-Attention (the installed flash-attn build, FA-2 or FA-3)
     * `comfy kitchen attention`: Comfy Kitchen INT8 attention, resolved through ComfyUI's own attention registry; when the backend is not registered it falls back to PyTorch attention with ComfyUI's own warning
     * `sageattn_qk_int8_pv_fp16_cuda (for only sm80)`: CUDA implementation (QK int8, PV FP16); the fp16-accumulate kernel is built for sm80 only, so sm100/sm120/sm121 run the fp8 kernel with per-warp quantization
     * `sageattn_qk_int8_pv_fp16_triton`: Triton implementation (QK int8, PV FP16)
@@ -147,11 +147,11 @@ This is a completely original implementation designed specifically for Distorch 
     * `sageattn_qk_int8_pv_fp8_cuda++`: CUDA implementation (QK int8, PV FP8, optimized)
     * `sageattn3`: SageAttention 3 implementation (Blackwell support)
     * `sageattn3_per_block_mean`: SageAttention 3 implementation (per-block mean version)
-  * `allow_compile`: Allow torch.compile for the SageAttention function (requires sageattn 2.2.0 or higher, default: False); `fa2` and `comfy kitchen attention` do not use it
+  * `allow_compile`: Allow torch.compile for the SageAttention function (requires sageattn 2.2.0 or higher, default: False); `Flash_Attention_2` and `comfy kitchen attention` do not use it
 * **Use Case**: Use this node to run the current model on a specific attention backend without changing ComfyUI's startup arguments. The node patches attention on each model execution and restores the captured backend on cleanup.
 * **Technical Details**:
   * Uses ComfyUI's callback system (ON_PRE_RUN, ON_CLEANUP) to patch attention dynamically
-  * Logs the resolved build once per run: `Patching comfy attention to use SageAttention <version>+cu<cuda>torch<torch>`, `Patching comfy attention to use Comfy Kitchen <version>+cu<cuda>torch<torch>`, or the `[ComfyUI] Using FA-2/FA-3 (Flash-Attention <version>) direct` line for `fa2`
+  * Logs the resolved build once per run: `Patching comfy attention to use SageAttention <version>+cu<cuda>torch<torch>`, `Patching comfy attention to use Comfy Kitchen <version>+cu<cuda>torch<torch>`, or the `[ComfyUI] Using FA-2/FA-3 (Flash-Attention <version>) direct` line for `Flash_Attention_2`
   * Restores the previous attention backend on cleanup; an override installed by another component after this node ran is left untouched
   * Compatible with ComfyUI's attention function format via the wrap_attn decorator
   * `comfy kitchen attention` resolves the same backend as ComfyUI's own `Model Attention Backend` node and carries its container function, so attention tensor containers take the prequantized path
@@ -315,7 +315,7 @@ pip install -r requirements.txt
 * For ModelPatchLoader workflows: Always use General Purge VRAM V2 (`clear_model_patches: True`) before upscaling to prevent OOM. Note that patch model format loaded via ModelPatchLoader is an exceptional format different from standard ControlNet models.
 * For Qwen3-VL workflows: Use DisTorchPurgeVRAMV2 with `purge_qwen3vl_models: True` after Qwen3-VL model usage to prevent OOM. The node automatically handles device_map="auto" case for models distributed across multiple devices.
 * For Nunchaku workflows (FLUX/Z-Image/Qwen-Image/SDXL): Use DisTorchPurgeVRAMV2 with `purge_nunchaku_models: True` after Nunchaku model usage to prevent OOM. The node automatically disables CPU offload and clears models from all detection locations (sys.modules, ComfyUI model management, and gc.get_objects()). For Nunchaku SDXL models (v2.2.0), the node now includes cache clearing functionality that can release approximately 2.5GB of VRAM.
-* For attention backend selection: use the **Patch Accel Attention DM** node to run the current model on a chosen attention backend. Select `auto` or one of the `sageattn_*` modes for SageAttention, `fa2` for Flash-Attention, or `comfy kitchen attention` for Comfy Kitchen INT8. The node patches attention on each model execution and restores the captured backend on cleanup; to restore it explicitly, run the node again with `accel_attention` set to `disabled`.
+* For attention backend selection: use the **Patch Accel Attention DM** node to run the current model on a chosen attention backend. Select `sageattn2_auto` or one of the `sageattn_*` modes for SageAttention, `Flash_Attention_2` for Flash-Attention, or `comfy kitchen attention` for Comfy Kitchen INT8. The node patches attention on each model execution and restores the captured backend on cleanup; to restore it explicitly, run the node again with `accel_attention` set to `disabled`.
 * **For multi-process environments (v2.4.0)**: Non-PyTorch VRAM usage (browsers, Discord, OBS, etc.) is now **automatically detected via NVML at startup** and dynamically applied to ComfyUI's memory management (General Manage VRAM). This prevents OOM errors that occur when ComfyUI overestimates available VRAM, ensuring system-wide memory safety without requiring any manual node configuration.
 
 ## License
