@@ -47,33 +47,95 @@ any = AnyType("*")
 #    RLock and documents what happens when page maps overlap in-flight kernels
 #    (CUDA_ERROR_ILLEGAL_ADDRESS, sticky result=700, abort). Destructive CUDA
 #    work here takes that same lock object and syncs the offload streams first,
-#    so a purge never unmaps a page under an in-flight copy.
+#    so a purge never unmaps a page under an in-flight copy. The loader loads
+#    that module by path as _hswq_fastdisk_guard and does not register it in
+#    sys.modules, so the lookup below also reaches the lock through the wrapper
+#    globals.
 #
 # Every step is independent and prints what it did or why it skipped.
 # ---------------------------------------------------------------------------
 
 _AIMDO_GUARD_SUFFIX = "comfy_aimdo_fastdisk_guard"
+# The loader loads the guard by path as _hswq_fastdisk_guard and does not put it
+# in sys.modules (measured on loader 3.7.9), so a name scan alone returns nothing.
+_AIMDO_GUARD_ALIASES = ("_hswq_fastdisk_guard",)
+# Modules the guard installs its wrappers into; each wrapper is defined inside the
+# guard file, so wrapper.__globals__ is the guard module dict holding _NATIVE_LOCK.
+_AIMDO_WRAPPER_ROOTS = ("comfy_aimdo", "comfy.memory_management")
 _PURGE_UNBOUNDED = 1 << 60
 
 
+def _purge_valid_lock(lock):
+    """Return lock when it looks like the guard RLock, else None."""
+    if (
+        lock is not None
+        and callable(getattr(lock, "acquire", None))
+        and callable(getattr(lock, "release", None))
+    ):
+        return lock
+    return None
+
+
 def _purge_aimdo_lock():
-    """Return (lock, module_name) of the HSWQ fast-disk native lock, or (None, None)."""
+    """Return (lock, origin) of the HSWQ fast-disk native lock, or (None, None).
+
+    Discovery, in order:
+      1. a sys.modules entry ending with comfy_aimdo_fastdisk_guard (loader
+         releases that imported the guard as a package module) or ending with
+         _hswq_fastdisk_guard;
+      2. the guard module reached through the wrappers it installs: a wrapper is
+         defined inside the guard file, so wrapper.__globals__ is the guard
+         module dict that holds _NATIVE_LOCK. This is the only route on loader
+         3.7.9, which loads the guard by path and never registers it.
+    """
     try:
         items = list(sys.modules.items())
     except Exception:
         return None, None
+
     for name, mod in items:
         if mod is None:
             continue
-        if not str(name).endswith(_AIMDO_GUARD_SUFFIX):
+        sname = str(name)
+        if not (sname.endswith(_AIMDO_GUARD_SUFFIX) or sname.endswith(_AIMDO_GUARD_ALIASES)):
             continue
-        lock = getattr(mod, "_NATIVE_LOCK", None)
-        if (
-            lock is not None
-            and callable(getattr(lock, "acquire", None))
-            and callable(getattr(lock, "release", None))
+        try:
+            lock = _purge_valid_lock(getattr(mod, "_NATIVE_LOCK", None))
+        except Exception:
+            lock = None
+        if lock is not None:
+            return lock, sname
+
+    seen = set()
+    for name, mod in items:
+        if mod is None:
+            continue
+        sname = str(name)
+        if not any(
+            sname == root or sname.startswith(root + ".")
+            for root in _AIMDO_WRAPPER_ROOTS
         ):
-            return lock, str(name)
+            continue
+        try:
+            members = list(vars(mod).values())
+        except Exception:
+            continue
+        for value in members:
+            try:
+                if not callable(value):
+                    continue
+                g = getattr(value, "__globals__", None)
+            except Exception:
+                continue
+            if not isinstance(g, dict):
+                continue
+            marker = id(g)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            lock = _purge_valid_lock(g.get("_NATIVE_LOCK"))
+            if lock is not None:
+                return lock, "%s: wrapper globals" % sname
     return None, None
 
 
