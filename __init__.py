@@ -269,8 +269,10 @@ NODE_CLASS_MAPPINGS = {}
 
 # Register Memory Manager nodes if available
 if MemoryManager is not None:
-    NODE_CLASS_MAPPINGS["MemoryManager"] = MemoryManager
-    print("[ComfyUI-VRAM-Manager] Registered MemoryManager node")
+    # "MemoryManager" is also claimed by comfyui-rtx4090-nodes in the registry
+    # node map, so the key carries the pack's DisTorch prefix (display unchanged).
+    NODE_CLASS_MAPPINGS["DisTorchMemoryManager"] = MemoryManager
+    print("[ComfyUI-VRAM-Manager] Registered DisTorchMemoryManager node")
 else:
     print("[ComfyUI-VRAM-Manager] ERROR: MemoryManager is None, not registered")
 
@@ -294,7 +296,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {}
 
 # Register Memory Manager node display names if available
 if MemoryManager is not None:
-    NODE_DISPLAY_NAME_MAPPINGS["MemoryManager"] = "Memory Manager"
+    NODE_DISPLAY_NAME_MAPPINGS["DisTorchMemoryManager"] = "Memory Manager"
 
 # Register Purge VRAM V2 node display name if available
 if DisTorchPurgeVRAMV2 is not None:
