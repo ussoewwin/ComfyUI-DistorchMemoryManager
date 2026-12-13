@@ -307,12 +307,19 @@ def _purge_reset_cast_buffers(tag: str) -> None:
     ``DIRTY_MMAPS`` keeps fast-disk mmaps that still need their bounce; ComfyUI
     0.48 adds ``CROSS_STEP_STATE`` to the same reset. ComfyUI runs this on
     prompt exit, which is after a purge node, so the references would otherwise
-    outlive the purge.
+    outlive the purge. Called under the same condition ComfyUI uses for its own
+    call: only when dynamic VRAM (comfy-aimdo) is enabled.
     """
     try:
+        import comfy.memory_management as mem
         import comfy.model_management as mm
     except Exception as e:
         print(f"VRAM purge[{tag}]: reset_cast_buffers skipped: {e}")
+        return
+    if not getattr(mem, "aimdo_enabled", False):
+        _purge_note_skip(
+            tag, "reset_cast_buffers", "dynamic VRAM (comfy-aimdo) is not enabled"
+        )
         return
     fn = getattr(mm, "reset_cast_buffers", None)
     if not callable(fn):
