@@ -4,12 +4,7 @@ Memory Manager nodes for DistorchMemoryManager
 import torch
 import gc
 
-# Backend capability helpers. The dual form keeps this file byte-identical
-# to the root copy (same reason as nodes/purge_vram.py).
-try:
-    from . import device_backend as _db
-except ImportError:
-    from .nodes import device_backend as _db
+from . import device_backend as _db
 
 # Safe import for pynvml (NVIDIA Management Library)
 # NVML exists only on NVIDIA builds; on any other backend the probe is

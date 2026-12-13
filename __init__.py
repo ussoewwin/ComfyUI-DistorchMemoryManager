@@ -258,12 +258,8 @@ try:
     from .nodes.memory_manager import MemoryManager, any
     print("[ComfyUI-VRAM-Manager] Successfully imported MemoryManager from .nodes.memory_manager")
 except ImportError as e:
-    try:
-        from nodes.memory_manager import MemoryManager, any
-        print("[ComfyUI-VRAM-Manager] Successfully imported MemoryManager from nodes.memory_manager")
-    except ImportError as e2:
-        print(f"[ComfyUI-VRAM-Manager] WARNING: Failed to import MemoryManager: {e2}")
-        MemoryManager = None
+    print(f"[ComfyUI-VRAM-Manager] WARNING: Failed to import MemoryManager: {e}")
+    MemoryManager = None
         # Fallback: define any locally if import fails
 class AnyType(str):
     """A special class that is always equal in not equal comparisons. Credit to pythongosssss"""
@@ -276,20 +272,13 @@ class AnyType(str):
 any = AnyType("*")
 
 
-# Import Purge VRAM V2 node.
-# Prefer nodes.purge_vram (Method 2c clears HSWQ NVFP4 runtime pools + ZI
-# ConvRot parity Hadamard after Distorch nuclear kill). Root purge_vram.py is
-# legacy fallback only.
+# Import Purge VRAM V2 node from nodes/purge_vram.py.
 try:
     from .nodes.purge_vram import DisTorchPurgeVRAMV2
     print("[ComfyUI-VRAM-Manager] Successfully imported DisTorchPurgeVRAMV2 from .nodes.purge_vram")
 except ImportError as e:
-    try:
-        from .purge_vram import DisTorchPurgeVRAMV2
-        print("[ComfyUI-VRAM-Manager] Successfully imported DisTorchPurgeVRAMV2 from .purge_vram")
-    except ImportError as e2:
-        print(f"[ComfyUI-VRAM-Manager] WARNING: Failed to import DisTorchPurgeVRAMV2: {e2}")
-        DisTorchPurgeVRAMV2 = None
+    print(f"[ComfyUI-VRAM-Manager] WARNING: Failed to import DisTorchPurgeVRAMV2: {e}")
+    DisTorchPurgeVRAMV2 = None
 
 
 # Import SageAttention patch node

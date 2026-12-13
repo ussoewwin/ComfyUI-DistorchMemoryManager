@@ -8,14 +8,7 @@ import os
 import logging
 import importlib
 
-# Backend capability helpers. The dual form keeps this file byte-identical
-# to the root copy: here '.device_backend' resolves to this package's
-# device_backend, while the root copy's first branch fails and the except
-# branch reaches '.nodes.device_backend'.
-try:
-    from . import device_backend as _db
-except ImportError:
-    from .nodes import device_backend as _db
+from . import device_backend as _db
 
 # AnyType mirrors the behavior of the original Purge VRAM node
 class AnyType(str):
@@ -307,13 +300,112 @@ def _purge_vbar_report(tag: str) -> int:
     return resident
 
 
+def _purge_reset_cast_buffers(tag: str) -> None:
+    """Release ComfyUI's cast-buffer caches after the models are gone.
+
+    ``LARGEST_CASTED_WEIGHT`` keeps a reference to the largest cast weight and
+    ``DIRTY_MMAPS`` keeps fast-disk mmaps that still need their bounce; ComfyUI
+    0.48 adds ``CROSS_STEP_STATE`` to the same reset. ComfyUI runs this on
+    prompt exit, which is after a purge node, so the references would otherwise
+    outlive the purge.
+    """
+    try:
+        import comfy.model_management as mm
+    except Exception as e:
+        print(f"VRAM purge[{tag}]: reset_cast_buffers skipped: {e}")
+        return
+    fn = getattr(mm, "reset_cast_buffers", None)
+    if not callable(fn):
+        _purge_note_skip(
+            tag, "reset_cast_buffers", "not present in comfy.model_management"
+        )
+        return
+    try:
+        fn()
+    except Exception as e:
+        print(f"VRAM purge[{tag}]: reset_cast_buffers failed: {e}")
+        return
+    print(f"VRAM purge[{tag}]: cast buffers reset")
+
+
+def _purge_release_ephemeral_models(tag: str) -> None:
+    """Release ComfyUI 0.48 ephemeral model states before the hard free.
+
+    ``EPHEMERAL_MODELS`` holds the ``ModelState`` objects that writable-model
+    sampling and CLIP ``generate`` register; ComfyUI releases them when the node
+    returns, after a purge node has finished. Releasing them here lets the
+    ``free_memory`` that follows reclaim what they held.
+    """
+    try:
+        import comfy.model_management as mm
+    except Exception as e:
+        print(f"VRAM purge[{tag}]: cleanup_ephemeral_models skipped: {e}")
+        return
+    fn = getattr(mm, "cleanup_ephemeral_models", None)
+    if not callable(fn):
+        _purge_note_skip(
+            tag,
+            "cleanup_ephemeral_models",
+            "not present in comfy.model_management (before ComfyUI 0.48)",
+        )
+        return
+    pending = getattr(mm, "EPHEMERAL_MODELS", None)
+    count = len(pending) if isinstance(pending, list) else 0
+    if count == 0:
+        return
+    try:
+        fn()
+    except Exception as e:
+        print(f"VRAM purge[{tag}]: cleanup_ephemeral_models failed: {e}")
+        return
+    print(f"VRAM purge[{tag}]: released {count} ephemeral model state(s)")
+
+
+def _purge_suspend_model_state_unload(patcher):
+    """Drop the model_state ON_UNLOAD_RAM callback for one drain, then restore.
+
+    ComfyUI 0.48 registers ``_save_before_ram_unload`` on ON_UNLOAD_RAM and
+    ``ModelPatcherDynamic.partially_unload_ram`` fires it before releasing the
+    pins. A purge drain frees VRAM; turning it into a disk write is wrong here,
+    and a write error raises out of the drain and leaves the pins in place.
+    Only the ``model_state`` key is touched; other callbacks keep running.
+    """
+    try:
+        import comfy.model_patcher as _mp
+
+        call_type = _mp.CallbacksMP.ON_UNLOAD_RAM
+    except Exception:
+        return None
+    get_keyed = getattr(patcher, "get_callbacks", None)
+    drop = getattr(patcher, "remove_callbacks_with_key", None)
+    put = getattr(patcher, "add_callback_with_key", None)
+    if not (callable(get_keyed) and callable(drop) and callable(put)):
+        return None
+    try:
+        saved = list(get_keyed(call_type, "model_state") or [])
+        if not saved:
+            return None
+        drop(call_type, "model_state")
+    except Exception:
+        return None
+
+    def restore() -> None:
+        for callback in saved:
+            try:
+                put(call_type, "model_state", callback)
+            except Exception:
+                pass
+
+    return restore
+
+
 def _purge_drain_module_pins() -> dict:
     """Flush and unregister every per-module pin through ComfyUI's own API.
 
     Uses __dict__ lookups only (no dir()/getattr probing on foreign objects,
     which can trigger third-party lazy loaders), one ModelPatcher at a time.
     """
-    report = {"models": 0, "freed_mb": 0.0, "failed": 0}
+    report = {"models": 0, "freed_mb": 0.0, "failed": 0, "model_state_suspended": 0}
     patchers = []
     try:
         for obj in gc.get_objects():
@@ -329,6 +421,9 @@ def _purge_drain_module_pins() -> dict:
         print(f"VRAM purge: per-module pin scan failed: {e}")
         return report
     for patcher in patchers:
+        restore = _purge_suspend_model_state_unload(patcher)
+        if restore is not None:
+            report["model_state_suspended"] += 1
         try:
             freed = patcher.partially_unload_ram(_PURGE_UNBOUNDED)
             report["models"] += 1
@@ -336,6 +431,9 @@ def _purge_drain_module_pins() -> dict:
         except Exception as e:
             report["failed"] += 1
             print(f"VRAM purge: pin drain failed for {type(patcher).__name__}: {e}")
+        finally:
+            if restore is not None:
+                restore()
     report["freed_mb"] = round(report["freed_mb"], 1)
     return report
 
@@ -711,6 +809,7 @@ class DisTorchPurgeVRAMV2:
                     if hasattr(mm, "unload_all_models") and callable(mm.unload_all_models):
                         mm.unload_all_models()
                         print("unload_all_models() issued")
+                        _purge_release_ephemeral_models("hard-free")
                     if _db.is_xpu() and hasattr(mm, "free_memory") and callable(mm.free_memory):
                         for di in range(_db.xpu_device_count()):
                             try:
@@ -734,6 +833,11 @@ class DisTorchPurgeVRAMV2:
                         comfy.model_management.soft_empty_cache()
                     except Exception as e:
                         print(f"Error in soft_empty_cache: {e}")
+
+                # Cast-buffer caches (largest cast weight, dirty fast-disk mmaps,
+                # 0.48+ cross-step state) are reset by ComfyUI on prompt exit, which
+                # is after this node; release them now that the models are gone.
+                _purge_reset_cast_buffers("hard-free")
                     
             except Exception as e:
                 print(f"Error purging models: {e}")
@@ -3940,10 +4044,14 @@ class DisTorchPurgeVRAMV2:
                     freed = 0
                     try:
                         if hasattr(obj, "partially_unload_ram") and callable(obj.partially_unload_ram):
+                            _restore_unload = _purge_suspend_model_state_unload(obj)
                             try:
                                 freed += int(obj.partially_unload_ram(1e30) or 0)
                             except Exception:
                                 pass
+                            finally:
+                                if _restore_unload is not None:
+                                    _restore_unload()
                         if hasattr(obj, "unregister_inactive_pins") and callable(obj.unregister_inactive_pins):
                             try:
                                 freed += int(obj.unregister_inactive_pins(1e30) or 0)
@@ -4027,6 +4135,7 @@ class DisTorchPurgeVRAMV2:
                         if hasattr(mm, "unload_all_models") and callable(mm.unload_all_models):
                             mm.unload_all_models()
                             print("HSWQ INT8/NVFP4: unload_all_models() issued")
+                            _purge_release_ephemeral_models("HSWQ")
                     except Exception as e:
                         print(f"HSWQ INT8/NVFP4: unload_all_models warning: {e}")
                     try:
@@ -4243,6 +4352,11 @@ class DisTorchPurgeVRAMV2:
                             mm.soft_empty_cache()
                 except Exception:
                     pass
+
+                # Cast-buffer caches (largest cast weight, dirty fast-disk mmaps,
+                # 0.48+ cross-step state) are reset by ComfyUI on prompt exit, which
+                # is after this node; release them while the aimdo lock is held.
+                _purge_reset_cast_buffers("HSWQ")
 
                 if _aimdo_held:
                     try:
