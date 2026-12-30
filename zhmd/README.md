@@ -11,7 +11,7 @@
   <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-DistorchMemoryManager/main/icon.png" width="128">
 </p>
 
-**ComfyUI-VRAM-Manager**（原 ComfyUI-DistorchMemoryManager）是 ComfyUI 的独立显存管理自定义节点。提供 Distorch 显存管理功能，高效处理 GPU/CPU 内存。支持清理 SeedVR2、Qwen3-VL、Nunchaku 模型（FLUX/Z-Image/Qwen-Image）以及 Ollama 服务端显存。在 General Purge VRAM V2 中内置了面向 ModelPatchLoader 工作流的模型补丁清理（clear_model_patches）功能。通过 NVML 自动检测非 PyTorch 的 VRAM 占用，在多进程环境下防止 OOM。
+**ComfyUI-VRAM-Manager**（原 ComfyUI-DistorchMemoryManager）是 ComfyUI 的独立显存管理自定义节点。提供 Distorch 显存管理功能，高效处理 GPU/CPU 内存。支持清理 SeedVR2、Qwen3-VL 以及 Ollama 服务端显存。在 General Purge VRAM V2 中内置了面向 ModelPatchLoader 工作流的模型补丁清理（clear_model_patches）功能。通过 NVML 自动检测非 PyTorch 的 VRAM 占用，在多进程环境下防止 OOM。
 
 ## 概述
 
@@ -53,12 +53,12 @@
   <img src="../png/pvram2.png" width="400">
 </p>
 
-* **说明**：Distorch 套件核心节点 **General Purge VRAM V2**（原 LayerStyle `LayerUtility: Purge VRAM V2`；类 id `DisTorchPurgeVRAMV2`）。专用于强力清理标准 ComfyUI 垃圾回收机制无法触及的 GPU/CPU 残留显存与深层底层缓存。全面覆盖标准 ComfyUI 模型、ModelPatchLoader 模型补丁、SeedVR2、Qwen3-VL、Nunchaku（FLUX / Z-Image / Qwen-Image / SDXL）以及外部 Ollama 服务端进程。
+* **说明**：Distorch 套件核心节点 **General Purge VRAM V2**（原 LayerStyle `LayerUtility: Purge VRAM V2`；类 id `DisTorchPurgeVRAMV2`）。专用于强力清理标准 ComfyUI 垃圾回收机制无法触及的 GPU/CPU 残留显存与深层底层缓存。全面覆盖标准 ComfyUI 模型、ModelPatchLoader 模型补丁、SeedVR2、Qwen3-VL 以及外部 Ollama 服务端进程。
 * **功能**：
   * 通过类 id `DisTorchPurgeVRAMV2` 完整保持对 LayerStyle 原版旧工作流的向下兼容性。
   * 强力激进的模型卸载流水线，具备完备的异常处理、可调用校验与脱钩/None `real_model` 安全处理。
   * 将模型补丁深度清理无缝集成于 `clear_model_patches` 开关下，配备即时 CUDA 缓存刷新、GPU 同步与 GC 回收。
-  * 针对专有第三方架构（SeedVR2、Qwen3-VL、Nunchaku、Ollama）的深层内存排空。
+  * 针对专有第三方架构（SeedVR2、Qwen3-VL、Ollama）的深层内存排空。
 * **输入**：任意类型 (`ANY`) 透传
 * **输出**：任意类型 (`ANY`) 透传
 * **选项**：
@@ -84,13 +84,6 @@
     * 在 `sys.modules` 与 `gc.get_objects()` 中深度扫描活跃的 Qwen3-VL 实例
     * 完整支持多设备配置（`device_map="auto"`）
     * 释放模型参数、缓冲区与内部执行状态
-  * `purge_nunchaku_models`：清理 Nunchaku 模型架构（FLUX / Z-Image / Qwen-Image / SDXL）：
-    * 支持 `NunchakuFluxTransformer2dModel`、`NunchakuZImageTransformer2DModel`、`NunchakuQwenImageTransformer2DModel` 与 `NunchakuSDXLUNet2DConditionModel`
-    * 清理前自动禁用 CPU offload 以防同步阻塞
-    * 跨 `sys.modules`、ComfyUI `current_loaded_models` 与 `gc.get_objects()` 进行多层级检索
-    * 彻底清理内部 cache 与临时数据属性
-    * 针对带 `diffusion_model` 的 `NunchakuSDXL` 包装类进行穿透解包，在保留模型外层结构的同时释放顶层参数（可回收约 2.5GB 显存）
-    * 执行强力垃圾回收（3 次 `gc.collect()`）与全设备 CUDA 缓存刷新
   * `Ollama`：清理由 **comfyui-ollama** 与 **comfyui-ollama-describer** 加载的外部 Ollama 服务端显存：
     * 专门针对 describer 默认的 `keep_model_alive=-1`（导致模型在后台常驻直至显式卸载）
     * 自动抓取两套自定义节点包的 `api_host` / `url` 地址，循环轮询 `GET /api/ps` 直至列表清空
@@ -99,7 +92,7 @@
 * **架构与设计原理**：
   * **工作流延续性**：通过类 id `DisTorchPurgeVRAMV2` 完整无缝平替已停更的 LayerStyle 节点，保障既有历史工作流正常运行。
   * **超越标准 ComfyUI Unload**：ComfyUI 标准 `model_management.unload_all_models()` 仅管理其内部模型注册表中记录的模型，无法触及外部框架、自定义运行器缓存或第三方后台服务。
-  * **统一多引擎排空**：将 SeedVR2 独立模型缓存、Qwen3-VL 多设备自动映射、Nunchaku 特殊包装结构、ModelPatchLoader 附属补丁以及外部 Ollama 服务端实例的显存回收，完全集中于单个节点一站式搞定，无需在工作流中串联多个冗余的独立清理节点。
+  * **统一多引擎排空**：将 SeedVR2 独立模型缓存、Qwen3-VL 多设备自动映射、ModelPatchLoader 附属补丁以及外部 Ollama 服务端实例的显存回收，完全集中于单个节点一站式搞定，无需在工作流中串联多个冗余的独立清理节点。
 
 #### Memory Manager（高级）
 
@@ -253,17 +246,6 @@ pip install -r requirements.txt
 3. `purge_cache: True` 与 `purge_models: True`
 4. 节点自动处理 device_map="auto"
 
-### Nunchaku 模型 OOM（FLUX/Z-Image/Qwen-Image/SDXL）
-
-**解决办法**：
-
-1. 使用 **DisTorchPurgeVRAMV2**
-2. `purge_nunchaku_models: True`
-3. 清理前自动禁用 CPU offload
-4. `purge_cache: True` 与 `purge_models: True`
-5. 支持 NunchakuFluxTransformer2dModel、NunchakuZImageTransformer2DModel、NunchakuQwenImageTransformer2DModel、NunchakuSDXLUNet2DConditionModel（v2.2.0）
-6. Nunchaku SDXL 可清理 cache 与临时数据，约释放 2.5GB VRAM（v2.2.0）
-
 ## 技术细节
 
 ### 已实现功能
@@ -283,15 +265,6 @@ pip install -r requirements.txt
   * 支持 device_map="auto"
   * 清理参数、缓冲区与内部状态
   * 支持 hf_device_map
-* Nunchaku 模型清理（v1.4.0，v2.2.0 增强）
-  * 支持 FLUX/Z-Image/Qwen-Image/SDXL 四类 Nunchaku 模型
-  * 清理前禁用 CPU offload
-  * 多路径搜索（sys.modules、current_loaded_models、gc.get_objects()）
-  * 处理嵌套结构（ModelPatcher、ComfyFluxWrapper）
-  * 清理 offload_manager
-  * NunchakuSDXL 包装与 diffusion_model（v2.2.0）
-  * 清理 _cache、_state_dict_cache 等（v2.2.0）
-  * 更积极的 GC 与 CUDA 缓存清理（v2.2.0）
 
 ### 安全特性
 
@@ -307,7 +280,6 @@ pip install -r requirements.txt
 * 注意：视频生成推理阶段 VRAM 紧张时，扩页面文件帮助有限
 * ModelPatchLoader 工作流：放大前务必使用 General Purge VRAM V2（`clear_model_patches: True`）
 * Qwen3-VL：使用 DisTorchPurgeVRAMV2 且 `purge_qwen3vl_models: True`
-* Nunchaku（FLUX/Z-Image/Qwen-Image/SDXL）：`purge_nunchaku_models: True`；SDXL v2.2.0 约可释放 2.5GB
 * 注意力后端选择：使用 **Patch Accel Attention DM** 节点让当前模型使用指定注意力后端。SageAttention 选择 `sageattn2_auto` 或任一 `sageattn_*` 模式，Flash-Attention 选择 `Flash_Attention_2`，Comfy Kitchen INT8 选择 `comfy kitchen attention`。节点在每次模型执行时打补丁、清理时恢复捕获的后端；如需显式恢复，可将 `accel_attention` 设为 `disabled` 再运行一次
 * **多进程环境（v2.4.0）**：启动时通过 NVML 自动检测非 PyTorch VRAM 并应用于 General Manage VRAM，无需手动配置节点
 

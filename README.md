@@ -11,7 +11,7 @@
   <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-DistorchMemoryManager/main/icon.png" width="128">
 </p>
 
-**ComfyUI-VRAM-Manager** (formerly ComfyUI-DistorchMemoryManager) is an independent memory management custom node for ComfyUI. Provides Distorch memory management functionality for efficient GPU/CPU memory handling. Supports purging of SeedVR2, Qwen3-VL, Nunchaku models (FLUX/Z-Image/Qwen-Image), and Ollama server VRAM. Features integrated Model Patch Memory Cleaner functionality inside General Purge VRAM V2 for ModelPatchLoader workflows. Auto-detects non-PyTorch VRAM usage via NVML to prevent OOM errors in multi-process environments.
+**ComfyUI-VRAM-Manager** (formerly ComfyUI-DistorchMemoryManager) is an independent memory management custom node for ComfyUI. Provides Distorch memory management functionality for efficient GPU/CPU memory handling. Supports purging of SeedVR2, Qwen3-VL, and Ollama server VRAM. Features integrated Model Patch Memory Cleaner functionality inside General Purge VRAM V2 for ModelPatchLoader workflows. Auto-detects non-PyTorch VRAM usage via NVML to prevent OOM errors in multi-process environments.
 
 ## Overview
 
@@ -53,12 +53,12 @@ This is a completely original implementation designed specifically for Distorch 
   <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-DistorchMemoryManager/main/png/pvram2.png" width="400">
 </p>
 
-* **Description**: Distortch suite node **General Purge VRAM V2** (formerly LayerStyle `LayerUtility: Purge VRAM V2`; class id `DisTorchPurgeVRAMV2`). A unified, aggressive memory purging node designed to eliminate GPU/CPU residual allocations and deep caches that standard ComfyUI garbage collection cannot reach. Fully supports standard ComfyUI models, ModelPatchLoader patches, SeedVR2, Qwen3-VL, Nunchaku (FLUX / Z-Image / Qwen-Image / SDXL), and external Ollama server processes.
+* **Description**: Distortch suite node **General Purge VRAM V2** (formerly LayerStyle `LayerUtility: Purge VRAM V2`; class id `DisTorchPurgeVRAMV2`). A unified, aggressive memory purging node designed to eliminate GPU/CPU residual allocations and deep caches that standard ComfyUI garbage collection cannot reach. Fully supports standard ComfyUI models, ModelPatchLoader patches, SeedVR2, Qwen3-VL, and external Ollama server processes.
 * **Features**:
   * Preserves complete UI and workflow compatibility with legacy LayerStyle pipelines via class id `DisTorchPurgeVRAMV2`.
   * Aggressive model unloading with robust error handling, callable verification, and safe handling of detached/None `real_model` references.
   * Deep model patch cleanup directly integrated under `clear_model_patches` with instant CUDA cache flush, synchronization, and GC.
-  * Comprehensive memory evacuation across specialized third-party architectures (SeedVR2, Qwen3-VL, Nunchaku, Ollama).
+  * Comprehensive memory evacuation across specialized third-party architectures (SeedVR2, Qwen3-VL, Ollama).
 * **Input**: Any data type (`ANY`) passthrough
 * **Output**: Any data type (`ANY`) passthrough
 * **Options**:
@@ -84,13 +84,6 @@ This is a completely original implementation designed specifically for Distorch 
     * Searches for Qwen3-VL models in `sys.modules` and `gc.get_objects()`
     * Handles `device_map="auto"` case for multi-device models
     * Clears model parameters, buffers, and internal execution state
-  * `purge_nunchaku_models`: Clear Nunchaku models (FLUX / Z-Image / Qwen-Image / SDXL) from GPU memory:
-    * Supports `NunchakuFluxTransformer2dModel`, `NunchakuZImageTransformer2DModel`, `NunchakuQwenImageTransformer2DModel`, and `NunchakuSDXLUNet2DConditionModel`
-    * Disables CPU offload before clearing models to prevent stalls
-    * Searches in `sys.modules`, ComfyUI `current_loaded_models`, and `gc.get_objects()`
-    * Clears cache and temporary data attributes across all detection methods
-    * Handles `NunchakuSDXL` wrapper class with direct `diffusion_model` access; preserves model structure while clearing top-level parameters (~2.5GB VRAM recovered)
-    * Performs aggressive garbage collection (3x `gc.collect()`) and CUDA cache clearing
   * `Ollama`: Purge Ollama server VRAM loaded by **comfyui-ollama** and **comfyui-ollama-describer**:
     * Targets describer's default `keep_model_alive=-1` (model stays loaded until explicitly unloaded)
     * Harvests `api_host` / `url` from both custom-node packs; loops `GET /api/ps` until empty
@@ -99,7 +92,7 @@ This is a completely original implementation designed specifically for Distorch 
 * **Architecture & Design Rationale**:
   * **Workflow Continuity**: Preserves full compatibility for pipelines built on the discontinued LayerStyle node via class id `DisTorchPurgeVRAMV2`.
   * **Beyond Standard ComfyUI Unload**: Standard `model_management.unload_all_models()` only tracks models registered within ComfyUI's internal model registry. It cannot reach external frameworks, custom runner caches, or third-party background services.
-  * **Unified Multi-Engine Purge**: Consolidates memory evacuation for SeedVR2's independent model cache, Qwen3-VL's multi-device auto-mapping, Nunchaku's transformer wrapper structures, ModelPatchLoader auxiliary attachments, and external Ollama server instances into a single, comprehensive node without requiring multiple separate cleaner utilities.
+  * **Unified Multi-Engine Purge**: Consolidates memory evacuation for SeedVR2's independent model cache, Qwen3-VL's multi-device auto-mapping, ModelPatchLoader auxiliary attachments, and external Ollama server instances into a single, comprehensive node without requiring multiple separate cleaner utilities.
 
 #### Memory Manager (Advanced)
 
@@ -253,17 +246,6 @@ pip install -r requirements.txt
 3. Enable `purge_cache: True` and `purge_models: True` for comprehensive cleanup
 4. The node handles device_map="auto" case for multi-device models automatically
 
-### OOM with Nunchaku Models (FLUX/Z-Image/Qwen-Image/SDXL)
-
-**Solution**:
-
-1. Use **DisTorchPurgeVRAMV2** node
-2. Enable `purge_nunchaku_models: True` to clear Nunchaku models from GPU memory
-3. The node automatically disables CPU offload before clearing models
-4. Enable `purge_cache: True` and `purge_models: True` for comprehensive cleanup
-5. Works with NunchakuFluxTransformer2dModel, NunchakuZImageTransformer2DModel, NunchakuQwenImageTransformer2DModel, and NunchakuSDXLUNet2DConditionModel (v2.2.0)
-6. For Nunchaku SDXL models, the node now clears cache and temporary data attributes, releasing approximately 2.5GB of VRAM (v2.2.0)
-
 ## Technical Details
 
 ### Implemented Features
@@ -283,15 +265,6 @@ pip install -r requirements.txt
   * Handles device_map="auto" case for multi-device models
   * Clears model parameters, buffers, and internal state
   * Supports hf_device_map processing for distributed models
-* Nunchaku model purging (v1.4.0, Enhanced in v2.2.0)
-  * Supports NunchakuFluxTransformer2dModel, NunchakuZImageTransformer2DModel, NunchakuQwenImageTransformer2DModel, and NunchakuSDXLUNet2DConditionModel (v2.2.0)
-  * Automatically disables CPU offload before clearing models
-  * Searches in sys.modules, ComfyUI current_loaded_models, and gc.get_objects()
-  * Handles nested model structures (ModelPatcher, ComfyFluxWrapper)
-  * Clears offload_manager to release offloaded memory
-  * NunchakuSDXL wrapper class detection and diffusion_model access (v2.2.0)
-  * Cache and temporary data clearing (_cache, _state_dict_cache, _non_persistent_buffers_set) (v2.2.0)
-  * More aggressive garbage collection and CUDA cache clearing for better VRAM release (v2.2.0)
 
 ### Safety Features
 
@@ -307,7 +280,6 @@ pip install -r requirements.txt
 * Note: For OOM during video generation inference (where VRAM is critical), paging file expansion won't help
 * For ModelPatchLoader workflows: Always use General Purge VRAM V2 (`clear_model_patches: True`) before upscaling to prevent OOM. Note that patch model format loaded via ModelPatchLoader is an exceptional format different from standard ControlNet models.
 * For Qwen3-VL workflows: Use DisTorchPurgeVRAMV2 with `purge_qwen3vl_models: True` after Qwen3-VL model usage to prevent OOM. The node automatically handles device_map="auto" case for models distributed across multiple devices.
-* For Nunchaku workflows (FLUX/Z-Image/Qwen-Image/SDXL): Use DisTorchPurgeVRAMV2 with `purge_nunchaku_models: True` after Nunchaku model usage to prevent OOM. The node automatically disables CPU offload and clears models from all detection locations (sys.modules, ComfyUI model management, and gc.get_objects()). For Nunchaku SDXL models (v2.2.0), the node now includes cache clearing functionality that can release approximately 2.5GB of VRAM.
 * For attention backend selection: use the **Patch Accel Attention DM** node to run the current model on a chosen attention backend. Select `sageattn2_auto` or one of the `sageattn_*` modes for SageAttention, `Flash_Attention_2` for Flash-Attention, or `comfy kitchen attention` for Comfy Kitchen INT8. The node patches attention on each model execution and restores the captured backend on cleanup; to restore it explicitly, run the node again with `accel_attention` set to `disabled`.
 * **For multi-process environments (v2.4.0)**: Non-PyTorch VRAM usage (browsers, Discord, OBS, etc.) is now **automatically detected via NVML at startup** and dynamically applied to ComfyUI's memory management (General Manage VRAM). This prevents OOM errors that occur when ComfyUI overestimates available VRAM, ensuring system-wide memory safety without requiring any manual node configuration.
 
