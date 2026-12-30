@@ -68,6 +68,7 @@
     * 调用 `cleanup_models_gc()` 进行底层垃圾回收
     * 将所有活跃模型标记为未使用
     * 通过 `model_unload()` 强力卸载显存中的模型
+    * 调用 `unload_all_models()` 并对各 CUDA（或 XPU）设备执行 `free_memory(1e30)`
     * 若 ComfyUI 运行环境中可用则调用 `soft_empty_cache()`
     * 包含健全的异常处理、`None` 检查与 `callable()` 校验（安全处理 `real_model` 为 `None` 的异常模型引用）
   * `clear_model_patches`：清理 ModelPatchLoader 加载的模型补丁（默认：`True`；完全继承并统一原独立 Model Patch Memory Cleaner 功能）：
@@ -79,11 +80,12 @@
     * 排空 SeedVR2 `GlobalModelCache` 中所有缓存的 DiT 模型
     * 排空 SeedVR2 `GlobalModelCache` 中所有缓存的 VAE 模型
     * 清理 runner 运行模板
-    * 调用 SeedVR2 原生 API `release_model_memory()` 正确释放显存
+    * 通过 SeedVR2 `GlobalModelCache` 的 `remove_dit()` 与 `remove_vae()` API 释放各缓存模型
   * `purge_qwen3vl_models`：从 GPU 显存深度清理 Qwen3-VL 模型：
-    * 在 `sys.modules` 与 `gc.get_objects()` 中深度扫描活跃的 Qwen3-VL 实例
-    * 完整支持多设备配置（`device_map="auto"`）
-    * 释放模型参数、缓冲区与内部执行状态
+    * 从已加载的 `sys.modules` `__dict__` 与 `__subclasses__()` 收集 Qwen3-VL 模型类（`Qwen3VLForConditionalGeneration`、`Qwen3VLMoeForConditionalGeneration`、`Qwen3VLModel`、`Qwen3VLMoeModel`、`Qwen3VLTextModel`、`Qwen3VLMoeTextModel`）及其子类（不对模块做 `dir()`/`getattr()` 扫描）
+    * 以精确 `type` 集合成员关系扫描 `gc.get_objects()`，并排除嵌套子模型使每个物理模型只处理一次
+    * 移除自定义节点缓存与模块全局引用，并通过 `model_unload()` 卸载 ComfyUI 已加载的 Qwen3-VL 模型（即便 `purge_models=False` 也生效）
+    * 在 `torch.cuda.synchronize()` 后将参数与缓冲区的 `.data` 替换为 0 元素 CPU 张量并清除 `quant_state`（不进行主机内存拷贝），随后执行 `gc.collect()` 与 CUDA 缓存清理
   * `Ollama`：清理由 **comfyui-ollama** 与 **comfyui-ollama-describer** 加载的外部 Ollama 服务端显存：
     * 专门针对 describer 默认的 `keep_model_alive=-1`（导致模型在后台常驻直至显式卸载）
     * 自动抓取两套自定义节点包的 `api_host` / `url` 地址，循环轮询 `GET /api/ps` 直至列表清空
@@ -92,7 +94,7 @@
 * **架构与设计原理**：
   * **工作流延续性**：通过类 id `DisTorchPurgeVRAMV2` 完整无缝平替已停更的 LayerStyle 节点，保障既有历史工作流正常运行。
   * **超越标准 ComfyUI Unload**：ComfyUI 标准 `model_management.unload_all_models()` 仅管理其内部模型注册表中记录的模型，无法触及外部框架、自定义运行器缓存或第三方后台服务。
-  * **统一多引擎排空**：将 SeedVR2 独立模型缓存、Qwen3-VL 多设备自动映射、ModelPatchLoader 附属补丁以及外部 Ollama 服务端实例的显存回收，完全集中于单个节点一站式搞定，无需在工作流中串联多个冗余的独立清理节点。
+  * **统一多引擎排空**：将 SeedVR2 独立模型缓存、Qwen3-VL 模型存储与缓存清理、ModelPatchLoader 附属补丁以及外部 Ollama 服务端实例的显存回收，完全集中于单个节点一站式搞定，无需在工作流中串联多个冗余的独立清理节点。
 
 #### Memory Manager（高级）
 
@@ -100,7 +102,7 @@
   <img src="../png/mmanager.png" width="400">
 </p>
 
-* **说明**：综合内存管理节点（面向高级用户）
+* **说明**：综合内存管理节点（面向高级用户；显示名 `Memory Manager`，类 id `DisTorchMemoryManager`）
 * **功能**：详细内存管理，含 UI 损坏防护与通用 VRAM 管理
 * **输入**：任意类型 (ANY)
 * **输出**：任意类型 (ANY)
@@ -109,7 +111,7 @@
    * `clean_cpu`：清理 CPU 内存（慎用）
    * `force_gc`：强制垃圾回收
    * `reset_virtual_memory`：重置虚拟内存
-   * `restore_original_functions`：恢复原始函数
+   * `restore_original_functions`：恢复原始 `model_management` 函数
 
 #### Patch Accel Attention DM（v2.3.0 新增）
 
@@ -161,7 +163,7 @@ pip install -r requirements.txt
 
 3. (For SageAttention nodes) Install prebuilt Windows wheels from the [Sage-Attention-and-Sparge-Attention-HSWQ](https://huggingface.co/ussoewwin/Sage-Attention-and-Sparge-Attention-HSWQ) Hugging Face repo - `sageattention` (SA2) and `sageattn3` (SA3) are published for multiple Python/torch/CUDA combos. Pick the wheel matching your environment (`cp3xx` = Python version, `torch2.xx` / `cu1xx` = torch/CUDA build).
 4. 重启 ComfyUI
-5. 节点将出现在节点面板的「Memory」分类中
+5. 节点将出现在节点面板的「Memory」（Memory Manager、Patch Accel Attention DM）与「Distorch/Memory」（General Purge VRAM V2）分类中
 
 ## 使用
 
@@ -244,7 +246,7 @@ pip install -r requirements.txt
 1. 使用 **DisTorchPurgeVRAMV2**
 2. `purge_qwen3vl_models: True`
 3. `purge_cache: True` 与 `purge_models: True`
-4. 节点自动处理 device_map="auto"
+4. 节点直接跨设备释放参数与缓冲区存储（含多设备放置），无需主机内存拷贝
 
 ## 技术细节
 
@@ -260,11 +262,11 @@ pip install -r requirements.txt
   * 从 `current_loaded_models` 移除
   * `cleanup_models_gc()` 防泄漏
   * 处理 ModelPatchLoader 的异常补丁格式
-* Qwen3-VL 模型清理（v1.4.0）
-  * 在 sys.modules 与 gc.get_objects() 中搜索
-  * 支持 device_map="auto"
-  * 清理参数、缓冲区与内部状态
-  * 支持 hf_device_map
+* Qwen3-VL 模型清理（v1.4.0，v2.6.0 更新）
+  * 从已加载的 sys.modules 收集 Qwen3-VL 模型类与子类，并以精确 type 集合扫描 gc.get_objects()
+  * 处理顶层 Qwen3-VL 模型并排除嵌套子模型，移除自定义节点缓存与模块全局引用
+  * 即便 purge_models=False 也通过 model_unload() 卸载 ComfyUI 已加载的 Qwen3-VL 模型
+  * 同步后将参数与缓冲区存储替换为 0 元素 CPU 张量（清除 quant_state，不进行主机内存拷贝）
 
 ### 安全特性
 

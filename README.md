@@ -68,6 +68,7 @@ This is a completely original implementation designed specifically for Distorch 
     * Calls `cleanup_models_gc()` for garbage collection
     * Marks all models as not currently used
     * Aggressively unloads models via `model_unload()`
+    * Issues `unload_all_models()` and `free_memory(1e30)` on CUDA (or XPU) devices
     * Calls `soft_empty_cache()` if available
     * Includes robust error handling, `None` checks, and `callable()` validation for all method calls (safely handling models with `None` `real_model` references)
   * `clear_model_patches`: Clear model patches loaded via ModelPatchLoader (default: `True`; fully integrates the standalone Model Patch Memory Cleaner):
@@ -79,11 +80,12 @@ This is a completely original implementation designed specifically for Distorch 
     * Clears all cached DiT models from SeedVR2's `GlobalModelCache`
     * Clears all cached VAE models from SeedVR2's `GlobalModelCache`
     * Clears runner templates
-    * Properly releases model memory using SeedVR2's `release_model_memory()`
+    * Releases each cached model through SeedVR2 `GlobalModelCache` `remove_dit()` and `remove_vae()` APIs
   * `purge_qwen3vl_models`: Clear Qwen3-VL models from GPU memory:
-    * Searches for Qwen3-VL models in `sys.modules` and `gc.get_objects()`
-    * Handles `device_map="auto"` case for multi-device models
-    * Clears model parameters, buffers, and internal execution state
+    * Resolves Qwen3-VL model classes (`Qwen3VLForConditionalGeneration`, `Qwen3VLMoeForConditionalGeneration`, `Qwen3VLModel`, `Qwen3VLMoeModel`, `Qwen3VLTextModel`, `Qwen3VLMoeTextModel`) and their subclasses from already-loaded `sys.modules` `__dict__` and `__subclasses__()` (no `dir()`/`getattr()` module scans)
+    * Scans `gc.get_objects()` by exact `type` set membership, skipping nested child models so each physical model is handled once
+    * Removes custom-node cache and module global references and unloads ComfyUI-registered Qwen3-VL models via `model_unload()` (works even when `purge_models=False`)
+    * After `torch.cuda.synchronize()`, replaces parameter and buffer `.data` with 0-element CPU tensors and clears `quant_state` (no host-RAM copy), followed by `gc.collect()` and CUDA cache flush
   * `Ollama`: Purge Ollama server VRAM loaded by **comfyui-ollama** and **comfyui-ollama-describer**:
     * Targets describer's default `keep_model_alive=-1` (model stays loaded until explicitly unloaded)
     * Harvests `api_host` / `url` from both custom-node packs; loops `GET /api/ps` until empty
@@ -92,7 +94,7 @@ This is a completely original implementation designed specifically for Distorch 
 * **Architecture & Design Rationale**:
   * **Workflow Continuity**: Preserves full compatibility for pipelines built on the discontinued LayerStyle node via class id `DisTorchPurgeVRAMV2`.
   * **Beyond Standard ComfyUI Unload**: Standard `model_management.unload_all_models()` only tracks models registered within ComfyUI's internal model registry. It cannot reach external frameworks, custom runner caches, or third-party background services.
-  * **Unified Multi-Engine Purge**: Consolidates memory evacuation for SeedVR2's independent model cache, Qwen3-VL's multi-device auto-mapping, ModelPatchLoader auxiliary attachments, and external Ollama server instances into a single, comprehensive node without requiring multiple separate cleaner utilities.
+  * **Unified Multi-Engine Purge**: Consolidates memory evacuation for SeedVR2's independent model cache, Qwen3-VL's model storage and cache cleanup, ModelPatchLoader auxiliary attachments, and external Ollama server instances into a single, comprehensive node without requiring multiple separate cleaner utilities.
 
 #### Memory Manager (Advanced)
 
@@ -100,7 +102,7 @@ This is a completely original implementation designed specifically for Distorch 
   <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-DistorchMemoryManager/main/png/mmanager.png" width="400">
 </p>
 
-* **Description**: Comprehensive memory management node (for advanced users)
+* **Description**: Comprehensive memory management node (for advanced users; display name `Memory Manager`, class id `DisTorchMemoryManager`)
 * **Features**: Detailed memory management with UI corruption protection and general VRAM management
 * **Input**: Any data type (ANY)
 * **Output**: Any data type (ANY)
@@ -109,7 +111,7 @@ This is a completely original implementation designed specifically for Distorch 
    * `clean_cpu`: Clear CPU memory (use with caution)  
    * `force_gc`: Force garbage collection  
    * `reset_virtual_memory`: Reset virtual memory
-   * `restore_original_functions`: Restore original functions
+   * `restore_original_functions`: Restore original `model_management` functions
 
 #### Patch Accel Attention DM (New in v2.3.0)
 
@@ -161,7 +163,7 @@ pip install -r requirements.txt
 
 3. (For SageAttention nodes) Install prebuilt wheels for Windows from the [Sage-Attention-and-Sparge-Attention-HSWQ](https://huggingface.co/ussoewwin/Sage-Attention-and-Sparge-Attention-HSWQ) Hugging Face repo — `sageattention` (SA2) and `sageattn3` (SA3) are published there for multiple Python/torch/CUDA combinations. Pick the wheel matching your environment (`cp3xx` = Python version, `torch2.xx` / `cu1xx` = torch/CUDA build).
 4. Restart ComfyUI
-5. Nodes will appear in the "Memory" category in the node palette
+5. Nodes will appear in the node palette under "Memory" (Memory Manager, Patch Accel Attention DM) and "Distorch/Memory" (General Purge VRAM V2)
 
 ## Usage
 
@@ -244,7 +246,7 @@ pip install -r requirements.txt
 1. Use **DisTorchPurgeVRAMV2** node
 2. Enable `purge_qwen3vl_models: True` to clear Qwen3-VL models from GPU memory
 3. Enable `purge_cache: True` and `purge_models: True` for comprehensive cleanup
-4. The node handles device_map="auto" case for multi-device models automatically
+4. The node releases parameter and buffer storages directly across devices (including multi-device placement) without host-RAM copies
 
 ## Technical Details
 
@@ -260,11 +262,11 @@ pip install -r requirements.txt
   * Removes from `current_loaded_models` list
   * Performs `cleanup_models_gc()` to prevent memory leaks
   * Handles exceptional patch model format loaded via ModelPatchLoader (different from standard ControlNet)
-* Qwen3-VL model purging (v1.4.0)
-  * Searches for Qwen3-VL models in sys.modules and gc.get_objects()
-  * Handles device_map="auto" case for multi-device models
-  * Clears model parameters, buffers, and internal state
-  * Supports hf_device_map processing for distributed models
+* Qwen3-VL model purging (v1.4.0, updated in v2.6.0)
+  * Resolves Qwen3-VL model classes and subclasses from already-loaded sys.modules and scans gc.get_objects() by exact type set
+  * Handles top-level Qwen3-VL models and skips nested child models, and removes custom-node cache and module global references
+  * Unloads ComfyUI-registered Qwen3-VL models via model_unload() even when purge_models=False
+  * Replaces parameter and buffer storages with 0-element CPU tensors after synchronize (clears quant_state, no host-RAM copy)
 
 ### Safety Features
 
@@ -279,7 +281,7 @@ pip install -r requirements.txt
 * Expanding paging file size can also reduce OOM occurrences during upscaling
 * Note: For OOM during video generation inference (where VRAM is critical), paging file expansion won't help
 * For ModelPatchLoader workflows: Always use General Purge VRAM V2 (`clear_model_patches: True`) before upscaling to prevent OOM. Note that patch model format loaded via ModelPatchLoader is an exceptional format different from standard ControlNet models.
-* For Qwen3-VL workflows: Use DisTorchPurgeVRAMV2 with `purge_qwen3vl_models: True` after Qwen3-VL model usage to prevent OOM. The node automatically handles device_map="auto" case for models distributed across multiple devices.
+* For Qwen3-VL workflows: Use DisTorchPurgeVRAMV2 with `purge_qwen3vl_models: True` after Qwen3-VL model usage to prevent OOM. It unloads ComfyUI-registered Qwen3-VL models via `model_unload()` and frees parameter and buffer storages directly across devices without host-RAM copies.
 * For attention backend selection: use the **Patch Accel Attention DM** node to run the current model on a chosen attention backend. Select `sageattn2_auto` or one of the `sageattn_*` modes for SageAttention, `Flash_Attention_2` for Flash-Attention, or `comfy kitchen attention` for Comfy Kitchen INT8. The node patches attention on each model execution and restores the captured backend on cleanup; to restore it explicitly, run the node again with `accel_attention` set to `disabled`.
 * **For multi-process environments (v2.4.0)**: Non-PyTorch VRAM usage (browsers, Discord, OBS, etc.) is now **automatically detected via NVML at startup** and dynamically applied to ComfyUI's memory management (General Manage VRAM). This prevents OOM errors that occur when ComfyUI overestimates available VRAM, ensuring system-wide memory safety without requiring any manual node configuration.
 
