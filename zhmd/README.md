@@ -11,7 +11,7 @@
   <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-DistorchMemoryManager/main/icon.png" width="128">
 </p>
 
-**ComfyUI-VRAM-Manager**（原 ComfyUI-DistorchMemoryManager）是 ComfyUI 的独立显存管理自定义节点。提供 Distorch 显存管理功能，高效处理 GPU/CPU 内存。支持清理 SeedVR2、Qwen3-VL、Nunchaku 模型（FLUX/Z-Image/Qwen-Image）、HSWQ 以及 Ollama 服务端显存。在 General Purge VRAM V2 中内置了面向 ModelPatchLoader 工作流的模型补丁清理（clear_model_patches）功能。通过 NVML 自动检测非 PyTorch 的 VRAM 占用，在多进程环境下防止 OOM。
+**ComfyUI-VRAM-Manager**（原 ComfyUI-DistorchMemoryManager）是 ComfyUI 的独立显存管理自定义节点。提供 Distorch 显存管理功能，高效处理 GPU/CPU 内存。支持清理 SeedVR2、Qwen3-VL、Nunchaku 模型（FLUX/Z-Image/Qwen-Image）以及 Ollama 服务端显存。在 General Purge VRAM V2 中内置了面向 ModelPatchLoader 工作流的模型补丁清理（clear_model_patches）功能。通过 NVML 自动检测非 PyTorch 的 VRAM 占用，在多进程环境下防止 OOM。
 
 ## 概述
 
@@ -53,12 +53,12 @@
   <img src="../png/pvram2.png" width="400">
 </p>
 
-* **说明**：Distorch 套件核心节点 **General Purge VRAM V2**（原 LayerStyle `LayerUtility: Purge VRAM V2`；类 id `DisTorchPurgeVRAMV2`）。专用于强力清理标准 ComfyUI 垃圾回收机制无法触及的 GPU/CPU 残留显存与深层底层缓存。全面覆盖标准 ComfyUI 模型、ModelPatchLoader 模型补丁、SeedVR2、Qwen3-VL、Nunchaku（FLUX / Z-Image / Qwen-Image / SDXL）、完整 HSWQ 运行时链路（含 INT8 及 NVFP4 运行时池/CUDA 图）以及外部 Ollama 服务端进程。
+* **说明**：Distorch 套件核心节点 **General Purge VRAM V2**（原 LayerStyle `LayerUtility: Purge VRAM V2`；类 id `DisTorchPurgeVRAMV2`）。专用于强力清理标准 ComfyUI 垃圾回收机制无法触及的 GPU/CPU 残留显存与深层底层缓存。全面覆盖标准 ComfyUI 模型、ModelPatchLoader 模型补丁、SeedVR2、Qwen3-VL、Nunchaku（FLUX / Z-Image / Qwen-Image / SDXL）以及外部 Ollama 服务端进程。
 * **功能**：
   * 通过类 id `DisTorchPurgeVRAMV2` 完整保持对 LayerStyle 原版旧工作流的向下兼容性。
   * 强力激进的模型卸载流水线，具备完备的异常处理、可调用校验与脱钩/None `real_model` 安全处理。
   * 将模型补丁深度清理无缝集成于 `clear_model_patches` 开关下，配备即时 CUDA 缓存刷新、GPU 同步与 GC 回收。
-  * 针对专有第三方架构（SeedVR2、Qwen3-VL、Nunchaku、HSWQ、Ollama）的深层内存排空。
+  * 针对专有第三方架构（SeedVR2、Qwen3-VL、Nunchaku、Ollama）的深层内存排空。
 * **输入**：任意类型 (`ANY`) 透传
 * **输出**：任意类型 (`ANY`) 透传
 * **选项**：
@@ -91,14 +91,7 @@
     * 彻底清理内部 cache 与临时数据属性
     * 针对带 `diffusion_model` 的 `NunchakuSDXL` 包装类进行穿透解包，在保留模型外层结构的同时释放顶层参数（可回收约 2.5GB 显存）
     * 执行强力垃圾回收（3 次 `gc.collect()`）与全设备 CUDA 缓存刷新
-  * `HSWQ`：深度清理 HSWQ 残留 GPU、工作区及主机锁定内存（覆盖完整 HSWQ 路径，包含 INT8 及 NVFP4）：
-    * 强制导入并排空 HSWQ `PinCache`；就地清空 `PromptExecutor` / `SEGS` 缓存（不在生成中途调用 `reset()` 打断任务）
-    * 适用时通过 `HostUnregister` 彻底释放主机锁定内存 `PINNED_MEMORY`
-    * 核心清理完成后重置 `comfy_kitchen` CUDA workspace / empty-tensor 缓存（Method **2c**），确保后续重新加载（含 INT8 GEMM）功能完好
-    * 扫描 `sys.modules` 中的 `nvfp4_runtime` 并调用 `clear_nvfp4_runtime_pools()`（Method **2c**），彻底清空 HSWQ **NVFP4** 运行时池与 CUDA 图，杜绝后续第二次 ConvRot NVFP4 生成崩溃（`quantize_nvfp4` / `PyCapsule` / `pooled TC path failed`）
-    * UI 标签显示为 **`HSWQ`**；向下兼容旧工作流参数 `"HSWQ INT8"`；日志前缀统一为 `HSWQ INT8/NVFP4:`
   * `Ollama`：清理由 **comfyui-ollama** 与 **comfyui-ollama-describer** 加载的外部 Ollama 服务端显存：
-    * 节点 UI 中直接位于 **`HSWQ`** 正下方
     * 专门针对 describer 默认的 `keep_model_alive=-1`（导致模型在后台常驻直至显式卸载）
     * 自动抓取两套自定义节点包的 `api_host` / `url` 地址，循环轮询 `GET /api/ps` 直至列表清空
     * 发送带 `keep_alive=0` 的 `/api/generate` 与 `/api/chat` 卸载请求，执行 `ollama stop`，并在可用时走 Client API 备用路径
@@ -106,7 +99,7 @@
 * **架构与设计原理**：
   * **工作流延续性**：通过类 id `DisTorchPurgeVRAMV2` 完整无缝平替已停更的 LayerStyle 节点，保障既有历史工作流正常运行。
   * **超越标准 ComfyUI Unload**：ComfyUI 标准 `model_management.unload_all_models()` 仅管理其内部模型注册表中记录的模型，无法触及外部框架、自定义运行器缓存或第三方后台服务。
-  * **统一多引擎排空**：将 SeedVR2 独立模型缓存、Qwen3-VL 多设备自动映射、Nunchaku 特殊包装结构、HSWQ 锁定缓存/kitchen 工作区/NVFP4 CUDA 图、ModelPatchLoader 附属补丁以及外部 Ollama 服务端实例的显存回收，完全集中于单个节点一站式搞定，无需在工作流中串联多个冗余的独立清理节点。
+  * **统一多引擎排空**：将 SeedVR2 独立模型缓存、Qwen3-VL 多设备自动映射、Nunchaku 特殊包装结构、ModelPatchLoader 附属补丁以及外部 Ollama 服务端实例的显存回收，完全集中于单个节点一站式搞定，无需在工作流中串联多个冗余的独立清理节点。
 
 #### Memory Manager（高级）
 

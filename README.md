@@ -11,7 +11,7 @@
   <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-DistorchMemoryManager/main/icon.png" width="128">
 </p>
 
-**ComfyUI-VRAM-Manager** (formerly ComfyUI-DistorchMemoryManager) is an independent memory management custom node for ComfyUI. Provides Distorch memory management functionality for efficient GPU/CPU memory handling. Supports purging of SeedVR2, Qwen3-VL, Nunchaku models (FLUX/Z-Image/Qwen-Image), HSWQ, and Ollama server VRAM. Features integrated Model Patch Memory Cleaner functionality inside General Purge VRAM V2 for ModelPatchLoader workflows. Auto-detects non-PyTorch VRAM usage via NVML to prevent OOM errors in multi-process environments.
+**ComfyUI-VRAM-Manager** (formerly ComfyUI-DistorchMemoryManager) is an independent memory management custom node for ComfyUI. Provides Distorch memory management functionality for efficient GPU/CPU memory handling. Supports purging of SeedVR2, Qwen3-VL, Nunchaku models (FLUX/Z-Image/Qwen-Image), and Ollama server VRAM. Features integrated Model Patch Memory Cleaner functionality inside General Purge VRAM V2 for ModelPatchLoader workflows. Auto-detects non-PyTorch VRAM usage via NVML to prevent OOM errors in multi-process environments.
 
 ## Overview
 
@@ -53,12 +53,12 @@ This is a completely original implementation designed specifically for Distorch 
   <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-DistorchMemoryManager/main/png/pvram2.png" width="400">
 </p>
 
-* **Description**: Distortch suite node **General Purge VRAM V2** (formerly LayerStyle `LayerUtility: Purge VRAM V2`; class id `DisTorchPurgeVRAMV2`). A unified, aggressive memory purging node designed to eliminate GPU/CPU residual allocations and deep caches that standard ComfyUI garbage collection cannot reach. Fully supports standard ComfyUI models, ModelPatchLoader patches, SeedVR2, Qwen3-VL, Nunchaku (FLUX / Z-Image / Qwen-Image / SDXL), full HSWQ execution pipelines (including INT8 & NVFP4 runtime pools/graphs), and external Ollama server processes.
+* **Description**: Distortch suite node **General Purge VRAM V2** (formerly LayerStyle `LayerUtility: Purge VRAM V2`; class id `DisTorchPurgeVRAMV2`). A unified, aggressive memory purging node designed to eliminate GPU/CPU residual allocations and deep caches that standard ComfyUI garbage collection cannot reach. Fully supports standard ComfyUI models, ModelPatchLoader patches, SeedVR2, Qwen3-VL, Nunchaku (FLUX / Z-Image / Qwen-Image / SDXL), and external Ollama server processes.
 * **Features**:
   * Preserves complete UI and workflow compatibility with legacy LayerStyle pipelines via class id `DisTorchPurgeVRAMV2`.
   * Aggressive model unloading with robust error handling, callable verification, and safe handling of detached/None `real_model` references.
   * Deep model patch cleanup directly integrated under `clear_model_patches` with instant CUDA cache flush, synchronization, and GC.
-  * Comprehensive memory evacuation across specialized third-party architectures (SeedVR2, Qwen3-VL, Nunchaku, HSWQ, Ollama).
+  * Comprehensive memory evacuation across specialized third-party architectures (SeedVR2, Qwen3-VL, Nunchaku, Ollama).
 * **Input**: Any data type (`ANY`) passthrough
 * **Output**: Any data type (`ANY`) passthrough
 * **Options**:
@@ -91,14 +91,7 @@ This is a completely original implementation designed specifically for Distorch 
     * Clears cache and temporary data attributes across all detection methods
     * Handles `NunchakuSDXL` wrapper class with direct `diffusion_model` access; preserves model structure while clearing top-level parameters (~2.5GB VRAM recovered)
     * Performs aggressive garbage collection (3x `gc.collect()`) and CUDA cache clearing
-  * `HSWQ`: Purge HSWQ residual GPU (and related host) memory — whole HSWQ path, not INT8-only:
-    * Force-imports and drains HSWQ `PinCache`; clears `PromptExecutor` / `SEGS` caches in-place (does not call `reset()` mid-prompt)
-    * Releases `PINNED_MEMORY` via `HostUnregister` where applicable
-    * Resets `comfy_kitchen` CUDA workspace / empty-tensor caches (Method **2c**) after core cleanup so reload (including INT8 GEMM) still works after purge
-    * Scans `sys.modules` for `nvfp4_runtime` and calls `clear_nvfp4_runtime_pools()` (Method **2c**) to clear HSWQ **NVFP4** runtime pools / CUDA graphs, preventing downstream ConvRot NVFP4 generation failures (`quantize_nvfp4` / `PyCapsule` / `pooled TC path failed`)
-    * UI label is **`HSWQ`**; legacy workflow kwargs `"HSWQ INT8"` remain accepted; log prefix `HSWQ INT8/NVFP4:`
   * `Ollama`: Purge Ollama server VRAM loaded by **comfyui-ollama** and **comfyui-ollama-describer**:
-    * Toggle appears directly below `HSWQ` in the node UI
     * Targets describer's default `keep_model_alive=-1` (model stays loaded until explicitly unloaded)
     * Harvests `api_host` / `url` from both custom-node packs; loops `GET /api/ps` until empty
     * Sends `/api/generate` and `/api/chat` with `keep_alive=0`; runs `ollama stop`; Client API fallback when available
@@ -106,7 +99,7 @@ This is a completely original implementation designed specifically for Distorch 
 * **Architecture & Design Rationale**:
   * **Workflow Continuity**: Preserves full compatibility for pipelines built on the discontinued LayerStyle node via class id `DisTorchPurgeVRAMV2`.
   * **Beyond Standard ComfyUI Unload**: Standard `model_management.unload_all_models()` only tracks models registered within ComfyUI's internal model registry. It cannot reach external frameworks, custom runner caches, or third-party background services.
-  * **Unified Multi-Engine Purge**: Consolidates memory evacuation for SeedVR2's independent model cache, Qwen3-VL's multi-device auto-mapping, Nunchaku's transformer wrapper structures, HSWQ's pinned caches / kitchen workspaces / NVFP4 CUDA graphs, ModelPatchLoader auxiliary attachments, and external Ollama server instances into a single, comprehensive node without requiring multiple separate cleaner utilities.
+  * **Unified Multi-Engine Purge**: Consolidates memory evacuation for SeedVR2's independent model cache, Qwen3-VL's multi-device auto-mapping, Nunchaku's transformer wrapper structures, ModelPatchLoader auxiliary attachments, and external Ollama server instances into a single, comprehensive node without requiring multiple separate cleaner utilities.
 
 #### Memory Manager (Advanced)
 
