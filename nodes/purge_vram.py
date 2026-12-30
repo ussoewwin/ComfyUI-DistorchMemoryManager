@@ -861,396 +861,331 @@ class DisTorchPurgeVRAMV2:
         # Purge Qwen3-VL models if requested
         if purge_qwen3vl_models:
             try:
+                import time as _qw_time
+                _qw_t0 = _qw_time.perf_counter()
                 print("Qwen3-VL: Starting purge process...")
-                # Try to import Qwen3VLForConditionalGeneration to check model type
-                qwen3vl_model_type = None
-                try:
-                    from transformers import Qwen3VLForConditionalGeneration
-                    qwen3vl_model_type = Qwen3VLForConditionalGeneration
-                    print("Qwen3-VL: Successfully imported Qwen3VLForConditionalGeneration")
-                except ImportError as e:
-                    print(f"Qwen3-VL: Failed to import Qwen3VLForConditionalGeneration: {e}")
-                
-                if qwen3vl_model_type is not None:
-                    qwen3vl_cleared = 0
-                    
-                    # Method 1: Search for Qwen3VL models in sys.modules and other places
-                    # Check if models are stored in any module attributes
-                    print("Qwen3-VL: Method 1 - Searching sys.modules for models...")
-                    modules_checked = 0
-                    # Create a copy of sys.modules.items() to avoid RuntimeError if dictionary changes during iteration
-                    modules_items = list(sys.modules.items())
-                    for module_name, module in modules_items:
-                        if module is None:
-                            continue
-                        modules_checked += 1
+
+                # Target top-level Qwen3-VL model classes. Resolved via sys.modules only
+                # (never lazy-imported here): Qwen3-VL models in memory imply their module
+                # is already loaded. Model discovery below does not rely on this lookup.
+                _qw_root_names = (
+                    "Qwen3VLForConditionalGeneration",
+                    "Qwen3VLMoeForConditionalGeneration",
+                    "Qwen3VLModel",
+                    "Qwen3VLMoeModel",
+                    "Qwen3VLTextModel",
+                    "Qwen3VLMoeTextModel",
+                )
+                _qw_root_set = set(_qw_root_names)
+                _qw_known_types = set()
+                for _qw_mod_name in (
+                    "transformers.models.qwen3_vl.modeling_qwen3_vl",
+                    "transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe",
+                ):
+                    _qw_mod = sys.modules.get(_qw_mod_name)
+                    if _qw_mod is None:
+                        continue
+                    for _qw_cls_name in _qw_root_names:
+                        _qw_c = _qw_mod.__dict__.get(_qw_cls_name)
+                        if isinstance(_qw_c, type):
+                            _qw_known_types.add(_qw_c)
+
+                def _collect_qw_subclasses(seed_types):
+                    seen = set(seed_types)
+                    stack = list(seed_types)
+                    while stack:
+                        cur = stack.pop()
                         try:
-                            # Check module attributes for Qwen3VL models
-                            for attr_name in dir(module):
+                            subs = cur.__subclasses__()
+                        except Exception:
+                            continue
+                        for s in subs:
+                            if s not in seen:
+                                seen.add(s)
+                                stack.append(s)
+                    return seen
+
+                _qw_all_types = _collect_qw_subclasses(_qw_known_types)
+
+                def _is_qwen3vl_model(obj):
+                    try:
+                        if type(obj) in _qw_all_types:
+                            return True
+                        cls = type(obj)
+                        cname = cls.__name__
+                        if cname not in _qw_root_set and not (
+                            cname.startswith("Qwen3VL") and cname.endswith("ForConditionalGeneration")
+                        ):
+                            return False
+                        if not isinstance(obj, torch.nn.Module):
+                            return False
+                        cfg = obj.__dict__.get("config")
+                        mtype = getattr(cfg, "model_type", "") if cfg is not None else ""
+                        return isinstance(mtype, str) and mtype.lower().startswith("qwen3_vl")
+                    except Exception:
+                        pass
+                    return False
+
+                # 1) Find Qwen3-VL models in memory without touching lazy module attributes
+                #    (dir()/getattr() on _LazyModule triggers thousands of lazy imports and
+                #    kernel repository network downloads).
+                if _qw_all_types:
+                    _qw_candidates = [o for o in gc.get_objects() if type(o) in _qw_all_types]
+                else:
+                    _qw_candidates = [
+                        o for o in gc.get_objects()
+                        if type(o).__name__ in _qw_root_set
+                        or (type(o).__name__.startswith("Qwen3VL") and type(o).__name__.endswith("ForConditionalGeneration"))
+                    ]
+                _qw_found = []
+                for _qw_o in _qw_candidates:
+                    if _is_qwen3vl_model(_qw_o):
+                        _qw_found.append(_qw_o)
+
+                # Drop nested sub-models at any depth (Qwen3VLModel / Qwen3VLTextModel inside
+                # Qwen3VLForConditionalGeneration) so each physical model is handled once.
+                _qw_ids = {id(o) for o in _qw_found}
+                _qw_child_owner = {}
+                for _qw_m in _qw_found:
+                    _qw_stack = list((_qw_m.__dict__.get("_modules") or {}).values())
+                    while _qw_stack:
+                        _qw_c = _qw_stack.pop()
+                        if _qw_c is None:
+                            continue
+                        if id(_qw_c) in _qw_ids and id(_qw_c) != id(_qw_m):
+                            _qw_child_owner.setdefault(id(_qw_c), id(_qw_m))
+                        _qw_cm = _qw_c.__dict__.get("_modules") if isinstance(_qw_c, torch.nn.Module) else None
+                        if _qw_cm:
+                            _qw_stack.extend(_qw_cm.values())
+                _qw_roots = [o for o in _qw_found if id(o) not in _qw_child_owner]
+                _qw_t1 = _qw_time.perf_counter()
+
+                def _qw_value_holds_target(v):
+                    try:
+                        if id(v) in _qw_ids:
+                            return True
+                        if type(v) in (tuple, list):
+                            for item in v[:4]:
+                                if id(item) in _qw_ids:
+                                    return True
+                            return False
+                        if type(v) is dict:
+                            if len(v) <= 64:
+                                for item in v.values():
+                                    if id(item) in _qw_ids:
+                                        return True
+                            return False
+                        vd = getattr(v, "__dict__", None)
+                        if type(vd) is dict and id(vd.get("model")) in _qw_ids:
+                            return True
+                    except Exception:
+                        pass
+                    return False
+
+                # 2) Drop cache / module references to those models so caches do not retain them.
+                _qw_cache_refs_removed = 0
+                _qw_module_attrs_removed = 0
+
+                def _qw_clean_dict_container(d, hint):
+                    nonlocal _qw_cache_refs_removed
+                    if type(d) is not dict or not d:
+                        return
+                    if id(d.get("model")) in _qw_ids:
+                        try:
+                            d.pop("model", None)
+                            _qw_cache_refs_removed += 1
+                        except Exception:
+                            pass
+                        return
+                    _hl = hint.lower()
+                    if not (hint.isupper() or "cache" in _hl or "model" in _hl):
+                        return
+                    _keys = [
+                        _k for _k, _v in list(d.items())
+                        if id(_v) in _qw_ids or _qw_value_holds_target(_v)
+                    ]
+                    for _k in _keys:
+                        try:
+                            d.pop(_k, None)
+                            _qw_cache_refs_removed += 1
+                        except Exception:
+                            pass
+
+                for _qw_mname, _qw_mod in (list(sys.modules.items()) if _qw_ids else []):
+                    if _qw_mod is None:
+                        continue
+                    try:
+                        _qw_md = _qw_mod.__dict__
+                        _qw_items = list(_qw_md.items())
+                    except Exception:
+                        continue
+                    for _qw_aname, _qw_val in _qw_items:
+                        if id(_qw_val) in _qw_ids:
+                            try:
+                                if _qw_md.get(_qw_aname) is _qw_val:
+                                    del _qw_md[_qw_aname]
+                                    _qw_module_attrs_removed += 1
+                            except Exception:
+                                pass
+                            continue
+                        if type(_qw_val) is dict:
+                            _qw_clean_dict_container(_qw_val, _qw_aname)
+                        elif type(_qw_val) is type:
+                            # Class-level caches (e.g. DirectLocalModelClient._model_cache)
+                            try:
+                                _qw_cvars = list(vars(_qw_val).items())
+                            except Exception:
+                                continue
+                            for _qw_cn, _qw_cv in _qw_cvars:
+                                if type(_qw_cv) is dict:
+                                    _qw_clean_dict_container(_qw_cv, _qw_cn)
+
+                # 2b) ComfyUI-native Qwen3-VL text encoders / CLIP models loaded from safetensors
+                # (e.g. Qwen3-VL TE via CLIPLoader: inner model class Qwen3VL / model_type qwen3vl_*).
+                # Unload through ComfyUI's own model_unload() so CPU/disk reload sources stay intact.
+                _qw_comfy_unloaded = 0
+                try:
+                    import comfy.model_management as _qw_mm
+                    _qw_clm = getattr(_qw_mm, "current_loaded_models", None)
+                    if isinstance(_qw_clm, list) and _qw_clm:
+                        def _qw_nn_is_qwen3vl(nmod):
+                            try:
+                                mt = nmod.__dict__.get("model_type")
+                                if isinstance(mt, str) and mt.lower().startswith("qwen3vl"):
+                                    return True
+                                if type(nmod).__name__.startswith("Qwen3VLVisionModel"):
+                                    return True
+                                mod_name = str(getattr(type(nmod), "__module__", ""))
+                                if mod_name == "comfy.text_encoders.qwen3vl" and type(nmod).__name__.startswith("Qwen3VL"):
+                                    return True
+                            except Exception:
+                                pass
+                            return False
+
+                        for _qw_i in range(len(_qw_clm) - 1, -1, -1):
+                            _qw_lm = _qw_clm[_qw_i]
+                            if _qw_lm is None:
+                                continue
+                            try:
+                                _qw_lmd = _qw_lm.__dict__
+                                _qw_mp = _qw_lmd.get("model")
+                                _qw_inner = _qw_mp.__dict__.get("model") if _qw_mp is not None else None
+                                if not isinstance(_qw_inner, torch.nn.Module):
+                                    _qw_inner = _qw_mp if isinstance(_qw_mp, torch.nn.Module) else None
+                                if _qw_inner is None:
+                                    continue
+                                _qw_match = False
+                                for _qw_nm in _qw_inner.modules():
+                                    if _qw_nn_is_qwen3vl(_qw_nm):
+                                        _qw_match = True
+                                        break
+                                if not _qw_match:
+                                    continue
                                 try:
-                                    attr = getattr(module, attr_name, None)
-                                    if attr is None:
-                                        continue
-                                    
-                                    # Check if it's a Qwen3VL model instance
-                                    if isinstance(attr, qwen3vl_model_type):
-                                        try:
-                                            print(f"Qwen3-VL: Found model instance at {module_name}.{attr_name}")
-                                            # Handle device_map="auto" case - move all modules from GPU to CPU
-                                            try:
-                                                if hasattr(attr, 'hf_device_map'):
-                                                    hf_device_map = attr.hf_device_map
-                                                    print(f"Qwen3-VL: Model has hf_device_map with {len(hf_device_map)} entries")
-                                                    modules_moved = 0
-                                                    for param_name, device in hf_device_map.items():
-                                                        # Handle different device formats: str ('cuda:0'), int (device index), or torch.device
-                                                        device_str = str(device) if device is not None else ''
-                                                        if device_str.startswith('cuda') or (isinstance(device, int) and device >= 0):
-                                                            print(f"Qwen3-VL: Moving module {param_name} from {device} to CPU")
-                                                            submodule = attr
-                                                            # Skip empty param_name (root module)
-                                                            if param_name:
-                                                                try:
-                                                                    for part in param_name.split('.'):
-                                                                        submodule = getattr(submodule, part)
-                                                                except AttributeError:
-                                                                    print(f"Qwen3-VL: Warning: Could not find module path {param_name}, skipping")
-                                                                    continue
-                                                            if hasattr(submodule, 'to'):
-                                                                submodule.to('cpu')
-                                                                modules_moved += 1
-                                                    print(f"Qwen3-VL: Moved {modules_moved} modules from GPU to CPU")
-                                            except Exception as e:
-                                                print(f"Qwen3-VL: Error handling hf_device_map: {e}")
-                                            
-                                            # Move model to CPU and clear GPU memory
-                                            try:
-                                                print(f"Qwen3-VL: Attempting to move model to CPU...")
-                                                if hasattr(attr, 'to'):
-                                                    attr.to('cpu')
-                                                    print(f"Qwen3-VL: Model moved to CPU using .to('cpu')")
-                                                elif hasattr(attr, 'cpu'):
-                                                    attr.cpu()
-                                                    print(f"Qwen3-VL: Model moved to CPU using .cpu()")
-                                            except Exception as e:
-                                                print(f"Qwen3-VL: Direct move to CPU failed: {e}, trying parameter-by-parameter move...")
-                                                # If direct move fails, try moving parameters individually
-                                                try:
-                                                    params_moved = 0
-                                                    for param in attr.parameters():
-                                                        if param.is_cuda:
-                                                            param.data = param.data.cpu()
-                                                            params_moved += 1
-                                                    buffers_moved = 0
-                                                    for buffer in attr.buffers():
-                                                        if buffer.is_cuda:
-                                                            buffer.data = buffer.data.cpu()
-                                                            buffers_moved += 1
-                                                    print(f"Qwen3-VL: Moved {params_moved} parameters and {buffers_moved} buffers to CPU")
-                                                except Exception as e2:
-                                                    print(f"Qwen3-VL: Parameter-by-parameter move also failed: {e2}")
-                                            
-                                            # Delete the model reference and force memory release
-                                            try:
-                                                # First, try to delete the attribute
-                                                if hasattr(module, attr_name):
-                                                    delattr(module, attr_name)
-                                                    print(f"Qwen3-VL: Deleted model reference from {module_name}.{attr_name}")
-                                            except Exception as e:
-                                                print(f"Qwen3-VL: Failed to delete model reference: {e}")
-                                            
-                                            # Force delete the model object itself
-                                            # Clear all parameters and buffers to release memory
-                                            try:
-                                                # Try to clear model's internal state more aggressively (delete, not move to CPU)
-                                                if hasattr(attr, 'named_parameters'):
-                                                    for name, param in list(attr.named_parameters(recurse=False)):
-                                                        if param is not None and hasattr(param, 'data'):
-                                                            try:
-                                                                if param.data is not None:
-                                                                    # Delete data instead of moving to CPU
-                                                                    del param.data
-                                                            except Exception:
-                                                                pass
-                                                if hasattr(attr, 'named_buffers'):
-                                                    for name, buffer in list(attr.named_buffers(recurse=False)):
-                                                        if buffer is not None and hasattr(buffer, 'data'):
-                                                            try:
-                                                                if buffer.data is not None:
-                                                                    # Delete data instead of moving to CPU
-                                                                    del buffer.data
-                                                            except Exception:
-                                                                pass
-                                                # Clear model's modules dict if available
-                                                if hasattr(attr, '_modules'):
-                                                    attr._modules.clear()
-                                                print(f"Qwen3-VL: Cleared model internal state")
-                                            except Exception as e:
-                                                print(f"Qwen3-VL: Warning: Failed to clear model internal state: {e}")
-                                            
-                                            try:
-                                                del attr
-                                                print(f"Qwen3-VL: Deleted model object")
-                                            except Exception as e:
-                                                print(f"Qwen3-VL: Failed to delete model object: {e}")
-                                            
-                                            qwen3vl_cleared += 1
-                                            print(f"Qwen3-VL: Successfully cleared model from {module_name}.{attr_name}")
-                                        except Exception as e:
-                                            print(f"Qwen3-VL: Error clearing model from {module_name}.{attr_name}: {e}")
-                                            import traceback
-                                            print(f"Qwen3-VL: Traceback: {traceback.format_exc()}")
-                                    
-                                    # Check if it's a dict containing a model (like {"model": model_object, "model_path": path})
-                                    elif isinstance(attr, dict) and 'model' in attr:
-                                        model_obj = attr.get('model')
-                                        if isinstance(model_obj, qwen3vl_model_type):
-                                            try:
-                                                print(f"Qwen3-VL: Found model in dict at {module_name}.{attr_name}")
-                                                # Handle device_map="auto" case - move all modules from GPU to CPU
-                                                try:
-                                                    if hasattr(model_obj, 'hf_device_map'):
-                                                        hf_device_map = model_obj.hf_device_map
-                                                        print(f"Qwen3-VL: Model in dict has hf_device_map with {len(hf_device_map)} entries")
-                                                        modules_moved = 0
-                                                        for param_name, device in hf_device_map.items():
-                                                            # Handle different device formats: str ('cuda:0'), int (device index), or torch.device
-                                                            device_str = str(device) if device is not None else ''
-                                                            if device_str.startswith('cuda') or (isinstance(device, int) and device >= 0):
-                                                                print(f"Qwen3-VL: Moving module {param_name} from {device} to CPU")
-                                                                submodule = model_obj
-                                                                # Skip empty param_name (root module)
-                                                                if param_name:
-                                                                    try:
-                                                                        for part in param_name.split('.'):
-                                                                            submodule = getattr(submodule, part)
-                                                                    except AttributeError:
-                                                                        print(f"Qwen3-VL: Warning: Could not find module path {param_name}, skipping")
-                                                                        continue
-                                                                if hasattr(submodule, 'to'):
-                                                                    submodule.to('cpu')
-                                                                    modules_moved += 1
-                                                        print(f"Qwen3-VL: Moved {modules_moved} modules from GPU to CPU")
-                                                except Exception as e:
-                                                    print(f"Qwen3-VL: Error handling hf_device_map in dict: {e}")
-                                                
-                                                # Move model to CPU
-                                                try:
-                                                    print(f"Qwen3-VL: Attempting to move model in dict to CPU...")
-                                                    if hasattr(model_obj, 'to'):
-                                                        model_obj.to('cpu')
-                                                        print(f"Qwen3-VL: Model in dict moved to CPU using .to('cpu')")
-                                                    elif hasattr(model_obj, 'cpu'):
-                                                        model_obj.cpu()
-                                                        print(f"Qwen3-VL: Model in dict moved to CPU using .cpu()")
-                                                except Exception as e:
-                                                    print(f"Qwen3-VL: Direct move to CPU failed: {e}, trying parameter-by-parameter move...")
-                                                    # If direct move fails, try moving parameters individually
-                                                    try:
-                                                        params_moved = 0
-                                                        for param in model_obj.parameters():
-                                                            if param.is_cuda:
-                                                                param.data = param.data.cpu()
-                                                                params_moved += 1
-                                                        buffers_moved = 0
-                                                        for buffer in model_obj.buffers():
-                                                            if buffer.is_cuda:
-                                                                buffer.data = buffer.data.cpu()
-                                                                buffers_moved += 1
-                                                        print(f"Qwen3-VL: Moved {params_moved} parameters and {buffers_moved} buffers to CPU")
-                                                    except Exception as e2:
-                                                        print(f"Qwen3-VL: Parameter-by-parameter move also failed: {e2}")
-                                                
-                                                # Clear the model from dict and force memory release
-                                                try:
-                                                    # Clear model's internal state before deletion (delete, not move to CPU)
-                                                    if hasattr(model_obj, 'named_parameters'):
-                                                        for name, param in list(model_obj.named_parameters(recurse=False)):
-                                                            if param is not None and hasattr(param, 'data'):
-                                                                try:
-                                                                    if param.data is not None:
-                                                                        # Delete data instead of moving to CPU
-                                                                        del param.data
-                                                                except Exception:
-                                                                    pass
-                                                    if hasattr(model_obj, 'named_buffers'):
-                                                        for name, buffer in list(model_obj.named_buffers(recurse=False)):
-                                                            if buffer is not None and hasattr(buffer, 'data'):
-                                                                try:
-                                                                    if buffer.data is not None:
-                                                                        # Delete data instead of moving to CPU
-                                                                        del buffer.data
-                                                                except Exception:
-                                                                    pass
-                                                    if hasattr(model_obj, '_modules'):
-                                                        model_obj._modules.clear()
-                                                    print(f"Qwen3-VL: Cleared model internal state from dict")
-                                                except Exception as e:
-                                                    print(f"Qwen3-VL: Warning: Failed to clear model internal state from dict: {e}")
-                                                
-                                                try:
-                                                    # Delete the model object first
-                                                    del model_obj
-                                                    print(f"Qwen3-VL: Deleted model object from dict")
-                                                except Exception as e:
-                                                    print(f"Qwen3-VL: Failed to delete model object from dict: {e}")
-                                                
-                                                # Clear the dict entry
-                                                attr['model'] = None
-                                                qwen3vl_cleared += 1
-                                                print(f"Qwen3-VL: Successfully cleared model from dict in {module_name}.{attr_name}")
-                                            except Exception as e:
-                                                print(f"Qwen3-VL: Error clearing model from dict in {module_name}.{attr_name}: {e}")
-                                                import traceback
-                                                print(f"Qwen3-VL: Traceback: {traceback.format_exc()}")
+                                    _qw_lm.currently_used = False
                                 except Exception:
                                     pass
-                        except Exception as e:
-                            print(f"Qwen3-VL: Error checking module {module_name}: {e}")
-                    print(f"Qwen3-VL: Method 1 complete - checked {modules_checked} modules")
-                    
-                    # Method 2: Force clear GPU memory for any remaining transformers models
-                    print("Qwen3-VL: Method 2 - Searching gc.get_objects() for models...")
-                    if torch.cuda.is_available():
-                        try:
-                            objects_checked = 0
-                            models_found_in_gc = 0
-                            # Get all objects in memory that might be transformers models
-                            for obj in gc.get_objects():
-                                objects_checked += 1
                                 try:
-                                    if isinstance(obj, qwen3vl_model_type):
-                                        print(
-                                            f"Qwen3-VL: Found model instance in gc.get_objects() (type: {type(obj).__name__}, id: {id(obj)})"
-                                        )
-                                        models_found_in_gc += 1
-                                        # For transformers models with device_map="auto", need to handle multiple devices
-                                        try:
-                                            # Try to get device info from model
-                                            if hasattr(obj, 'hf_device_map'):
-                                                hf_device_map = obj.hf_device_map
-                                                print(f"Qwen3-VL: Model has hf_device_map with {len(hf_device_map)} entries")
-                                                modules_moved = 0
-                                                # Model is distributed across multiple devices
-                                                # Move all modules to CPU
-                                                for param_name, device in hf_device_map.items():
-                                                    # Handle different device formats: str ('cuda:0'), int (device index), or torch.device
-                                                    device_str = str(device) if device is not None else ''
-                                                    if device_str.startswith('cuda') or (isinstance(device, int) and device >= 0):
-                                                        print(f"Qwen3-VL: Moving module {param_name} from {device} to CPU")
-                                                        submodule = obj
-                                                        # Skip empty param_name (root module)
-                                                        if param_name:
-                                                            try:
-                                                                for part in param_name.split('.'):
-                                                                    submodule = getattr(submodule, part)
-                                                            except AttributeError:
-                                                                print(f"Qwen3-VL: Warning: Could not find module path {param_name}, skipping")
-                                                                continue
-                                                        if hasattr(submodule, 'to'):
-                                                            submodule.to('cpu')
-                                                            modules_moved += 1
-                                                print(f"Qwen3-VL: Moved {modules_moved} modules from GPU to CPU")
-                                        except Exception as e:
-                                            print(f"Qwen3-VL: Error handling hf_device_map in gc objects: {e}")
-                                        
-                                        # Move entire model to CPU
-                                        try:
-                                            print(f"Qwen3-VL: Attempting to move model to CPU...")
-                                            if hasattr(obj, 'to'):
-                                                obj.to('cpu')
-                                                print(f"Qwen3-VL: Model moved to CPU using .to('cpu')")
-                                            elif hasattr(obj, 'cpu'):
-                                                obj.cpu()
-                                                print(f"Qwen3-VL: Model moved to CPU using .cpu()")
-                                        except Exception as e:
-                                            print(f"Qwen3-VL: Direct move to CPU failed: {e}, trying parameter-by-parameter move...")
-                                            # If model is quantized or has special structure, try moving parameters
-                                            try:
-                                                params_moved = 0
-                                                for param in obj.parameters():
-                                                    if param.is_cuda:
-                                                        param.data = param.data.cpu()
-                                                        params_moved += 1
-                                                buffers_moved = 0
-                                                for buffer in obj.buffers():
-                                                    if buffer.is_cuda:
-                                                        buffer.data = buffer.data.cpu()
-                                                        buffers_moved += 1
-                                                print(f"Qwen3-VL: Moved {params_moved} parameters and {buffers_moved} buffers to CPU")
-                                            except Exception as e2:
-                                                print(f"Qwen3-VL: Parameter-by-parameter move also failed: {e2}")
-                                        
-                                        # Force delete the model object and clear all references
-                                        try:
-                                            # Clear model's internal state more aggressively (delete, not move to CPU)
-                                            if hasattr(obj, 'named_parameters'):
-                                                for name, param in list(obj.named_parameters(recurse=False)):
-                                                    if param is not None and hasattr(param, 'data'):
-                                                        try:
-                                                            if param.data is not None:
-                                                                # Delete data instead of moving to CPU
-                                                                del param.data
-                                                        except Exception:
-                                                            pass
-                                            if hasattr(obj, 'named_buffers'):
-                                                for name, buffer in list(obj.named_buffers(recurse=False)):
-                                                    if buffer is not None and hasattr(buffer, 'data'):
-                                                        try:
-                                                            if buffer.data is not None:
-                                                                # Delete data instead of moving to CPU
-                                                                del buffer.data
-                                                        except Exception:
-                                                            pass
-                                            # Clear model's modules dict if available
-                                            if hasattr(obj, '_modules'):
-                                                obj._modules.clear()
-                                            print(f"Qwen3-VL: Cleared model internal state from gc.get_objects()")
-                                        except Exception as e:
-                                            print(f"Qwen3-VL: Warning: Failed to clear model internal state from gc.get_objects(): {e}")
-                                        
-                                        try:
-                                            del obj
-                                            print(f"Qwen3-VL: Deleted model object from gc.get_objects()")
-                                        except Exception as e:
-                                            print(f"Qwen3-VL: Failed to delete model object: {e}")
-                                        
-                                        qwen3vl_cleared += 1
-                                        print(f"Qwen3-VL: Successfully cleared model from gc.get_objects()")
-                                except Exception as e:
+                                    _qw_lm.model_unload()
+                                except Exception:
                                     pass
-                            print(
-                                f"Qwen3-VL: Method 2 complete - checked {objects_checked} objects, found {models_found_in_gc} models"
-                            )
-                        except Exception as e:
-                            print(f"Qwen3-VL: Error in GPU memory cleanup: {e}")
-                            import traceback
-                            print(f"Qwen3-VL: Traceback: {traceback.format_exc()}")
-                    
-                    # Force garbage collection and clear GPU cache
-                    print("Qwen3-VL: Running garbage collection...")
-                    gc.collect()
-                    gc.collect()  # Run twice to ensure cleanup
-                    if _db.is_xpu():
-                        _xpu_cleared = _db.xpu_clear_cache_all_devices()
-                        print(f"Qwen3-VL: Clearing XPU cache... ({_xpu_cleared} device(s))")
-                    if torch.cuda.is_available():
-                        print("Qwen3-VL: Clearing CUDA cache...")
-                        # Clear cache for all devices
-                        for device_idx in range(torch.cuda.device_count()):
-                            with torch.cuda.device(device_idx):
-                                torch.cuda.empty_cache()
-                                torch.cuda.ipc_collect()
+                                if len(_qw_clm) > _qw_i and _qw_clm[_qw_i] is _qw_lm:
+                                    _qw_clm.pop(_qw_i)
+                                else:
+                                    try:
+                                        _qw_clm.remove(_qw_lm)
+                                    except ValueError:
+                                        pass
+                                _qw_comfy_unloaded += 1
+                            except Exception:
+                                pass
+                except Exception as _qw_e_mm:
+                    print(f"Qwen3-VL: ComfyUI loaded-models check skipped: {_qw_e_mm}")
+
+                # 3) Free model tensor storages on GPU directly (no host-RAM copy, works for
+                #    bnb 4-bit/8-bit, device_map="auto", fp16/bf16) and drop quant state.
+                if _qw_roots and torch.cuda.is_available():
+                    try:
                         torch.cuda.synchronize()
-                        print("Qwen3-VL: CUDA cache cleared for all devices")
-                    
-                    if qwen3vl_cleared > 0:
-                        print(f"Qwen3-VL: Successfully cleared {qwen3vl_cleared} model(s)")
-                    else:
-                        print("Qwen3-VL: No models found in memory (models may not be cached or already cleared)")
-                else:
-                    print("Qwen3-VL: transformers library with Qwen3VLForConditionalGeneration not available")
-                    
+                    except Exception:
+                        pass
+
+                _qw_freed_tensor_mb = 0.0
+                for _qw_m in _qw_roots:
+                    try:
+                        # Clear bitsandbytes quant_state tensors (absmax / code / nested state2).
+                        for _qw_sub in list(_qw_m.modules()):
+                            _qw_qs = _qw_sub.__dict__.get("quant_state")
+                            if _qw_qs is not None and hasattr(_qw_qs, "__dict__"):
+                                try:
+                                    for _qw_k, _qw_qv in list(_qw_qs.__dict__.items()):
+                                        if torch.is_tensor(_qw_qv) and _qw_qv.is_cuda:
+                                            _qw_freed_tensor_mb += _qw_qv.numel() * _qw_qv.element_size() / (1024 * 1024)
+                                            _qw_qs.__dict__[_qw_k] = torch.empty(0, dtype=_qw_qv.dtype, device="cpu")
+                                        elif hasattr(_qw_qv, "__dict__"):
+                                            for _qw_k2, _qw_qv2 in list(_qw_qv.__dict__.items()):
+                                                if torch.is_tensor(_qw_qv2) and _qw_qv2.is_cuda:
+                                                    _qw_freed_tensor_mb += _qw_qv2.numel() * _qw_qv2.element_size() / (1024 * 1024)
+                                                    _qw_qv.__dict__[_qw_k2] = torch.empty(0, dtype=_qw_qv2.dtype, device="cpu")
+                                except Exception:
+                                    pass
+
+                        for _qw_p in list(_qw_m.parameters(recurse=True)):
+                            if _qw_p is None:
+                                continue
+                            try:
+                                _qw_bytes = _qw_p.numel() * _qw_p.element_size() if _qw_p.is_cuda else 0
+                                _qw_pdtype = _qw_p.dtype
+                                _qw_p.data = torch.empty(0, dtype=_qw_pdtype, device="cpu")
+                                _qw_qs2 = _qw_p.__dict__.get("quant_state")
+                                if _qw_qs2 is not None:
+                                    try:
+                                        del _qw_p.__dict__["quant_state"]
+                                    except Exception:
+                                        pass
+                                if _qw_bytes:
+                                    _qw_freed_tensor_mb += _qw_bytes / (1024 * 1024)
+                            except Exception:
+                                pass
+
+                        for _qw_b in list(_qw_m.buffers(recurse=True)):
+                            if _qw_b is None:
+                                continue
+                            try:
+                                _qw_bytes = _qw_b.numel() * _qw_b.element_size() if _qw_b.is_cuda else 0
+                                _qw_b.data = torch.empty(0, dtype=_qw_b.dtype, device="cpu")
+                                if _qw_bytes:
+                                    _qw_freed_tensor_mb += _qw_bytes / (1024 * 1024)
+                            except Exception:
+                                pass
+                    except Exception as _qw_e_model:
+                        print(f"Qwen3-VL: Error releasing model storage: {_qw_e_model}")
+
+                _qw_t2 = _qw_time.perf_counter()
+                print(
+                    f"Qwen3-VL: Found {len(_qw_roots)} model(s) "
+                    f"(scan {_qw_t1 - _qw_t0:.3f}s): removed {_qw_cache_refs_removed} cache ref(s), "
+                    f"{_qw_module_attrs_removed} module attr(s), {_qw_comfy_unloaded} ComfyUI model(s), "
+                    f"freed ~{_qw_freed_tensor_mb:.1f} MB tensor storage"
+                )
+
+                # 4) Single GC + CUDA cache release.
+                _qw_roots.clear()
+                _qw_found.clear()
+                gc.collect()
+                if _db.is_xpu():
+                    _xpu_cleared = _db.xpu_clear_cache_all_devices()
+                    print(f"Qwen3-VL: Clearing XPU cache... ({_xpu_cleared} device(s))")
+                if torch.cuda.is_available():
+                    for device_idx in range(torch.cuda.device_count()):
+                        with torch.cuda.device(device_idx):
+                            torch.cuda.empty_cache()
+                            torch.cuda.ipc_collect()
+                    print("Qwen3-VL: CUDA cache cleared for all devices")
+
+                _qw_t3 = _qw_time.perf_counter()
+                print(f"Qwen3-VL: Done in {_qw_t3 - _qw_t0:.3f}s")
+
             except Exception as e:
                 print(f"Qwen3-VL: Error purging models: {e}")
                 import traceback
