@@ -8,7 +8,7 @@
 </table>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-DistorchMemoryManager/main/icon.png" width="128">
+  <img src="https://raw.githubusercontent.com/ussoewwin/ComfyUI-DistorchMemoryManager/main/icon.png?v=2" width="128">
 </p>
 
 **ComfyUI-VRAM-Manager**（原 ComfyUI-DistorchMemoryManager）是 ComfyUI 的独立显存管理自定义节点。提供 Distorch 显存管理功能，高效处理 GPU/CPU 内存。支持清理 SeedVR2、Qwen3-VL 以及 Ollama 服务端显存。在 General Purge VRAM V2 中内置了面向 ModelPatchLoader 工作流的模型补丁清理（clear_model_patches）功能。通过 NVML 自动检测非 PyTorch 的 VRAM 占用，在多进程环境下防止 OOM。
